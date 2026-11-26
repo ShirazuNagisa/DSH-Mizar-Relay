@@ -107,6 +107,26 @@ export interface TunnelProvisionResult {
   readonly token: string
 }
 
+/**
+ * One device of the account was removed; the computer must drop what it holds
+ * for it.
+ *
+ * A phone's pairing token lives on the computer, minted by the computer itself
+ * (see {@link TunnelProvision}), so deleting the phone from the account is not
+ * enough to kill it. The relay knows both ends share an account, so it says so
+ * here the moment the roster changes rather than waiting for the phone's next
+ * failed handshake.
+ */
+export interface TunnelDeviceRevoked {
+  readonly t: 'device-revoked'
+  /** The account both ends are signed in to. */
+  readonly account: string
+  /** The device id that left the roster. */
+  readonly device: string
+  /** Its platform (`ios`, `ipados`, `macos`, ...), so the computer can word its UI. */
+  readonly platform: string
+}
+
 /** The first frame the relay sends after a tunnel authenticates. */
 export interface TunnelWelcome {
   readonly t: 'welcome'
@@ -131,6 +151,7 @@ export type RelayToHost =
   | TunnelStreamClose
   | TunnelPing
   | TunnelProvision
+  | TunnelDeviceRevoked
 
 /** Everything a computer may send to the relay. */
 export type HostToRelay =

@@ -31,6 +31,7 @@ import type {
   InviteRecord,
   InvitesFile,
   PublicUser,
+  RemovedDevice,
   SessionRecord,
   TokenEntitlement,
   TrafficWarning,
@@ -1034,6 +1035,55 @@ export class AccountStore {
       await this.#audit('device-revoked', { userId, deviceId })
       if (revoked) this.#entitlementsChanged(userId)
       return revoked
+    })
+  }
+
+  /**
+   * Remove one device from an account, at the owner's request.
+   *
+   * `revokeDevice` is the admin lever: it signs a device out and leaves the row,
+   * so the roster still shows what was there. The device's own owner asked for
+   * the opposite -- the row goes too, because "remove this phone" that leaves a
+   * revoked twin behind is not what the person meant.
+   *
+   * @param userId - the account whose roster is being edited.
+   * @param deviceId - the device to delete.
+   * @param callerDeviceId - the device making the request, so it cannot delete
+   *   itself; `null` when the caller did not say.
+   * @returns the removed device's identity, for tearing down its tunnel.
+   * @throws {AccountError} `SELF_DEVICE` (403) or `NO_SUCH_DEVICE` (404).
+   */
+  async removeDevice(
+    userId: string,
+    deviceId: string,
+    callerDeviceId: string | null,
+  ): Promise<RemovedDevice> {
+    const now = this.#now()
+    return this.#queue.run(async () => {
+      // Checked before the lookup: the caller's own device always exists, so
+      // "no such device" would be a misleading answer for it.
+      if (callerDeviceId !== null && deviceId === callerDeviceId) {
+        throw new AccountError('SELF_DEVICE', 'a device cannot remove itself; sign out instead', 403)
+      }
+      const user = this.#users.get(userId)
+      const index = user?.devices.findIndex((candidate) => candidate.id === deviceId) ?? -1
+      const device = index < 0 ? undefined : user?.devices[index]
+      if (user === undefined || device === undefined) {
+        throw new AccountError('NO_SUCH_DEVICE', 'that device is not on this account', 404)
+      }
+      user.devices.splice(index, 1)
+      let revoked = false
+      for (const session of this.#sessions) {
+        if (session.userId === userId && session.deviceId === deviceId && session.revokedAt === null) {
+          session.revokedAt = now
+          session.revokedReason = 'device-removed'
+          revoked = true
+        }
+      }
+      await this.#saveAccounts()
+      await this.#audit('device-removed', { userId, deviceId })
+      if (revoked) this.#entitlementsChanged(userId)
+      return { id: device.id, name: device.name, platform: device.platform }
     })
   }
 

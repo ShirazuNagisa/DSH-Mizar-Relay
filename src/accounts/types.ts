@@ -187,6 +187,19 @@ export interface PublicDevice {
   readonly current: boolean
 }
 
+/**
+ * What a successful device removal reports back.
+ *
+ * Only the three fields a caller acts on: the id to name in the answer, and the
+ * name and platform the relay needs to tear the right thing down -- a desktop
+ * tunnel for a computer, a pairing token on every computer for a phone.
+ */
+export interface RemovedDevice {
+  readonly id: string
+  readonly name: string
+  readonly platform: string
+}
+
 /** Public App Store entitlement shape. */
 export interface PublicAppStore {
   readonly paidUntil: number | null

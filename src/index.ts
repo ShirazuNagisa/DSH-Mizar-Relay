@@ -72,6 +72,7 @@ import {
   TUNNEL_PATH,
   TUNNEL_PROTOCOL_VERSION,
   splitRoomPath,
+  type TunnelDeviceRevoked,
 } from './protocol.js'
 
 /** Path prefix of the push API. */
@@ -1196,6 +1197,50 @@ export async function startRelay(
                 }
               }
               return null
+            },
+            /**
+             * A device left the roster: make it true on the tunnels too.
+             *
+             * Two things have to happen, and they are not exclusive. A removed
+             * computer's own tunnel cannot stay: the socket *is* the device's
+             * presence, and a device the account has removed but the relay
+             * still lists as online is a lie the phone keeps seeing. Separately,
+             * every computer the account still has may hold a pairing token for
+             * the removed device -- minted for a phone, or a `peer:` token for
+             * another computer -- and only the computers can drop those. So the
+             * notice goes to all surviving tunnels whichever kind was removed.
+             */
+            onDeviceRemoved(userId, device) {
+              let closed = false
+              for (const [room, host] of hostPresence) {
+                if (host.userId !== userId || host.deviceId !== device.id) continue
+                host.tunnel.close(4401, 'device removed')
+                hostPresence.delete(room)
+                closed = true
+              }
+              if (closed) {
+                log(`relay: ${device.id} was removed from ${userId}; its tunnel is closed`)
+              }
+              // Unconditional, and after the close above: the removed tunnel is
+              // no longer in `hostPresence`, so the computers that are told are
+              // exactly the ones that still need to forget the device.
+              let told = 0
+              for (const host of hostPresence.values()) {
+                if (host.userId !== userId) continue
+                if (!host.tunnel.alive) continue
+                // An anonymous literal rather than a typed binding: `notify`
+                // takes a plain record, and an interface only describes it.
+                host.tunnel.notify({
+                  t: 'device-revoked',
+                  account: userId,
+                  device: device.id,
+                  platform: device.platform,
+                } satisfies TunnelDeviceRevoked)
+                told += 1
+              }
+              if (told > 0) {
+                log(`relay: ${device.id} was removed from ${userId}; ${told} paired computer(s) were told`)
+              }
             },
           },
           notificationsEnabled: accountsConfig?.appstore.notificationsEnabled ?? true,

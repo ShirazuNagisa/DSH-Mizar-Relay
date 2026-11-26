@@ -16,7 +16,7 @@ import type { MailClient } from '../mail/client.js'
 import type { AccountStore } from './store.js'
 import { hashToken, validateDevice, validateEmail, validatePassword, validateUsername } from './store.js'
 import { callerDeviceId } from './identity.js'
-import { AccountError, type DeviceInput, type GitHubIdentity } from './types.js'
+import { AccountError, type DeviceInput, type GitHubIdentity, type RemovedDevice } from './types.js'
 import type { SurveyClient } from '../surveys/client.js'
 import type { VerificationCodes } from './verification.js'
 import { RateWindow } from './rate.js'
@@ -97,6 +97,16 @@ export interface AccountApiOptions {
         readonly peer?: boolean
       },
     ) => Promise<{ readonly room: string; readonly token: string } | null>
+    /**
+     * Tell the relay a device left the roster.
+     *
+     * The roster is the account service's; the tunnels are the relay's. This is
+     * the seam that lets a removal take effect where it is felt: the removed
+     * computer's tunnel is closed, and every computer still connected is told to
+     * drop the pairing token it minted for a removed phone. It runs after the
+     * store has already committed the change, so a slow relay cannot undo it.
+     */
+    readonly onDeviceRemoved?: (userId: string, device: RemovedDevice) => void
   }
 }
 
@@ -208,6 +218,12 @@ export class AccountApi {
     try {
       if (!this.#ipWindow.check(ip)) {
         this.#tooMany(context)
+        return true
+      }
+      // The one route whose path carries a value, so it cannot live in the
+      // table below: device ids are opaque installation ids.
+      if (request.method === 'DELETE' && path.startsWith('/devices/')) {
+        await this.#removeDevice(context)
         return true
       }
       switch (`${request.method ?? 'GET'} ${path}`) {
@@ -654,6 +670,26 @@ export class AccountApi {
         room: online.get(device.id) ?? null,
       }))
     writeJson(context.response, 200, { desktops })
+  }
+
+  /**
+   * Remove one device from this account.
+   *
+   * Any signed-in device of the account may remove another: the point is the
+   * phone you no longer have, and the one you do still have is what signs in.
+   * The asking device cannot remove itself -- that is `POST /logout`, and
+   * answering 403 says so rather than trading a live session for a surprise.
+   */
+  async #removeDevice(context: RequestContext): Promise<void> {
+    const deviceId = context.path.slice('/devices/'.length)
+    const target = deviceIdOf(context.request)
+    const user = await this.#store.me(bearer(context.request), target)
+    // The header names the caller; an older client omits it and `/me` has
+    // already marked the session's own device `current` for exactly this case.
+    const caller = callerDeviceId(target, user)
+    const removed = await this.#store.removeDevice(user.id, deviceId, caller)
+    this.#hosts?.onDeviceRemoved?.(user.id, removed)
+    writeJson(context.response, 200, { ok: true, deviceId: removed.id })
   }
 
   /**

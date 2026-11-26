@@ -470,6 +470,20 @@ export class Tunnel {
     }
   }
 
+  /**
+   * Send one control frame to the computer, without waiting for an answer.
+   *
+   * The frames this carries are advice -- "a device of your account was
+   * removed" -- so a closed or congested tunnel is not an error: the computer
+   * learns the same fact from its next `/me`, and failing a request over a
+   * notice nobody asked for would be worse than dropping it.
+   *
+   * @param frame - the frame to send.
+   */
+  notify(frame: Record<string, unknown>): void {
+    this.#write(frame)
+  }
+
   /** Close the tunnel. In-flight work fails rather than hanging. */
   close(code = 1000, reason = 'relay shutting down'): void {
     this.#socket.close(code, reason)

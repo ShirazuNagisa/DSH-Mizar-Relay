@@ -330,6 +330,7 @@ describe('delivery', () => {
       platform: 'android',
       environment: null,
       locale: 'zh-Hans',
+      mutedKinds: [],
     })
     const client = fakeClient(google, key.pem, 'mizar-alerts')
 
@@ -376,6 +377,7 @@ describe('delivery', () => {
       platform: 'android',
       environment: null,
       locale: 'en',
+      mutedKinds: [],
     })
     const client = fakeClient(google, key.pem)
 

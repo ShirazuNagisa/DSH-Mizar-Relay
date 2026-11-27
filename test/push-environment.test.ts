@@ -92,6 +92,7 @@ function registered(registry: PushRegistry, environment: ApnsEnvironment): void 
     liveActivityToken: '11223344',
     liveActivityStartToken: '55667788',
     locale: 'en',
+    mutedKinds: [],
   })
 }
 

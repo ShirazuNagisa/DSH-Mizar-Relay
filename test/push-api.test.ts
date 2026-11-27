@@ -343,6 +343,23 @@ describe('registering a device', () => {
     expect(JSON.stringify(statusBody)).not.toContain('deadbeef')
   })
 
+  it('reports which kinds the phone asked not to receive', async () => {
+    const base = await boot(null)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-1',
+      token: 'deadbeef',
+      environment: 'sandbox',
+      mutedKinds: ['approval', ' turn_end '],
+    })
+    const status = await fetch(`${base}/push/v1/status`, {
+      headers: { authorization: `Bearer ${MAC_A}` },
+    })
+    const body = (await status.json()) as { devices: Array<Record<string, unknown>> }
+    // The operator's own setting, surfaced so "approvals are missing but turn
+    // ends arrive" is answerable by curling this endpoint instead of guessing.
+    expect(body.devices[0]?.mutedKinds).toEqual(['approval', 'turn_end'])
+  })
+
   it('refuses a request with no credential', async () => {
     const base = await boot(null)
     const response = await fetch(`${base}/push/v1/register`, {
@@ -707,6 +724,89 @@ describe('notifying a room', () => {
     const reply = await post(base, '/push/v1/notify', MAC_A, notification)
     expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0, dropped: 0 })
     expect(received.map((entry) => entry.path)).toEqual(['/3/device/deadbeef'])
+  })
+
+  it('leaves out a device that muted this kind, and counts it as neither sent nor failed', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-1',
+      token: 'aaaa',
+      environment: 'sandbox',
+      mutedKinds: ['approval'],
+    })
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-2',
+      token: 'bbbb',
+      environment: 'sandbox',
+    })
+
+    const muted = await post(base, '/push/v1/notify', MAC_A, notification)
+    expect(muted.status).toBe(200)
+    expect(muted.json).toMatchObject({ ok: true, sent: 1, failed: 0, dropped: 0 })
+    // One banner, for the phone that still wants approvals. The muted one was
+    // not attempted, so it is not a failure and its token must not be retired.
+    expect(received.map((entry) => entry.path)).toEqual(['/3/device/bbbb'])
+
+    // The same switch does not touch the other kinds: muting approvals must not
+    // be a phone that stops being told anything.
+    received = []
+    const question = await post(base, '/push/v1/notify', MAC_A, { ...notification, kind: 'question' })
+    expect(question.json).toMatchObject({ ok: true, sent: 2, failed: 0, dropped: 0 })
+    expect(received.map((entry) => entry.path).sort()).toEqual(['/3/device/aaaa', '/3/device/bbbb'])
+  })
+
+  it('notifies a device whose mute list is unusable rather than dropping the device', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    // Every shape a broken or hostile body can take. None of them may turn into
+    // a refusal: the operator would have mangled one setting and lost all of
+    // their notifications.
+    const registrations = [
+      { deviceId: 'object', token: 'aaaa', env: 'sandbox', mutedKinds: { approval: true } },
+      { deviceId: 'overlong', token: 'bbbb', env: 'sandbox', mutedKinds: ['x'.repeat(64)] },
+      {
+        deviceId: 'many',
+        token: 'cccc',
+        env: 'sandbox',
+        mutedKinds: Array.from({ length: 51 }, (_, index) => `kind-${index}`),
+      },
+      { deviceId: 'mixed', token: 'dddd', env: 'sandbox', mutedKinds: [7, null, '   ', 'turn_end'] },
+    ]
+    for (const registration of registrations) {
+      const reply = await post(base, '/push/v1/register', MAC_A, {
+        deviceId: registration.deviceId,
+        token: registration.token,
+        environment: registration.env,
+        mutedKinds: registration.mutedKinds,
+      })
+      expect(reply.status, registration.deviceId).toBe(200)
+      expect(reply.json, registration.deviceId).toMatchObject({ ok: true })
+    }
+
+    // The only claim that survived is `turn_end` on the mixed record, so an
+    // approval still reaches all four.
+    const reply = await post(base, '/push/v1/notify', MAC_A, notification)
+    expect(reply.json).toMatchObject({ ok: true, sent: 4, failed: 0, dropped: 0 })
+    expect(received.map((entry) => entry.path).sort()).toEqual([
+      '/3/device/aaaa',
+      '/3/device/bbbb',
+      '/3/device/cccc',
+      '/3/device/dddd',
+    ])
+
+    const status = await fetch(`${base}/push/v1/status`, {
+      headers: { authorization: `Bearer ${MAC_A}` },
+    })
+    const body = (await status.json()) as { devices: Array<Record<string, unknown>> }
+    const muted = (deviceId: string): unknown =>
+      body.devices.find((device) => device['deviceId'] === deviceId)?.['mutedKinds']
+    expect(muted('object')).toEqual([])
+    expect(muted('overlong')).toEqual([])
+    // Bounded rather than trusted: sixty kilobytes of body still fits hundreds
+    // of entries, and the list is walked on every push.
+    expect(muted('many')).toHaveLength(8)
+    expect(muted('mixed')).toEqual(['turn_end'])
   })
 
   it('sends each device to the Apple its own token belongs to', async () => {

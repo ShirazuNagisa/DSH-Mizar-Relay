@@ -465,6 +465,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     // The registry normally folds these together on registration. A record
     // replayed by an older host can still arrive with the duplicate already in
@@ -480,6 +481,7 @@ describe('delivery', () => {
         liveActivityToken: null,
         liveActivityStartToken: null,
         locale: 'en',
+        mutedKinds: [],
         registeredAt: Date.now(),
       },
     ]
@@ -516,6 +518,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'zh-Hans',
+      mutedKinds: [],
     })
     const client = new ApnsClient(
       {
@@ -564,6 +567,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     registry.register('room-a', {
       deviceId: 'phone-2',
@@ -571,6 +575,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     const client = fakeClient(apple, key.pem)
 
@@ -610,12 +615,14 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     registry.register('room-a', {
       deviceId: 'pocket-testflight-build',
       token: 'bb',
       environment: 'production',
       locale: 'en',
+      mutedKinds: [],
     })
     const client = fakeClient(apple, key.pem)
 
@@ -660,6 +667,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     const client = new ApnsClient(
       { key: key.pem, keyId: 'K', teamId: 'T', topic: 'b', production: false, authority: apple.origin },
@@ -811,6 +819,7 @@ describe('delivery', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
     })
     const lines: string[] = []
     const outcome = await deliver({ registry, apns: null, fcm: null, log: (line) => lines.push(line) }, 'room-a', {
@@ -842,6 +851,7 @@ describe('ending a Live Activity', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
       liveActivityToken:
         overrides.liveActivityToken === undefined ? 'feedface' : overrides.liveActivityToken,
     })
@@ -1087,8 +1097,8 @@ describe('a provider token Apple will not accept', () => {
 describe('the registry', () => {
   it('keeps rooms apart', () => {
     const registry = new PushRegistry()
-    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en' })
-    registry.register('b', { deviceId: 'p2', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en' })
+    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
+    registry.register('b', { deviceId: 'p2', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
     expect(registry.devices('a')).toHaveLength(1)
     expect(registry.devices('b')).toHaveLength(1)
     expect(registry.roomCount).toBe(2)
@@ -1097,7 +1107,7 @@ describe('the registry', () => {
 
   it('replaces a re-registered device rather than accumulating it', () => {
     const registry = new PushRegistry()
-    const device = { deviceId: 'p1', token: 'aa', platform: 'ios' as const, environment: 'sandbox' as const, locale: 'en' }
+    const device = { deviceId: 'p1', token: 'aa', platform: 'ios' as const, environment: 'sandbox' as const, locale: 'en', mutedKinds: [] }
     registry.register('a', device)
     registry.register('a', { ...device, token: 'bb' })
     expect(registry.devices('a')).toHaveLength(1)
@@ -1114,30 +1124,31 @@ describe('the registry', () => {
           platform: 'ios',
           environment: 'sandbox',
           locale: 'en',
+          mutedKinds: [],
         }),
       ).toBe(true)
     }
     expect(
-      registry.register('a', { deviceId: 'p99', token: 't99', platform: 'ios', environment: 'sandbox', locale: 'en' }),
+      registry.register('a', { deviceId: 'p99', token: 't99', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] }),
     ).toBe(false)
     // Re-registering an existing device is not a new one.
     expect(
-      registry.register('a', { deviceId: 'p0', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en' }),
+      registry.register('a', { deviceId: 'p0', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] }),
     ).toBe(true)
   })
 
   it('forgets the record holding a retired token', () => {
     const registry = new PushRegistry()
-    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en' })
-    registry.register('a', { deviceId: 'p2', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en' })
+    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
+    registry.register('a', { deviceId: 'p2', token: 'bb', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
     expect(registry.forgetToken('a', 'aa')).toBe(1)
     expect(registry.devices('a').map((device) => device.deviceId)).toEqual(['p2'])
   })
 
   it('moves an install to a new device id when its Apple token is unchanged', () => {
     const registry = new PushRegistry()
-    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en' })
-    registry.register('a', { deviceId: 'p2', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en' })
+    registry.register('a', { deviceId: 'p1', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
+    registry.register('a', { deviceId: 'p2', token: 'aa', platform: 'ios', environment: 'sandbox', locale: 'en', mutedKinds: [] })
     expect(registry.devices('a')).toHaveLength(1)
     expect(registry.devices('a')[0]?.deviceId).toBe('p2')
   })
@@ -1149,6 +1160,7 @@ describe('the registry', () => {
       platform: 'ios' as const,
       environment: 'sandbox' as const,
       locale: 'en',
+      mutedKinds: [],
     }
     registry.register('room-a', {
       ...base, deviceId: 'device-a', liveActivityToken: 'old-card', liveActivityTokenObservedAt: 100,
@@ -1180,7 +1192,7 @@ describe('the registry', () => {
     const registry = new PushRegistry()
     const base = {
       deviceId: 'phone', token: 'alert-token', platform: 'ios' as const,
-      environment: 'sandbox' as const, locale: 'en',
+      environment: 'sandbox' as const, locale: 'en', mutedKinds: [],
     }
     registry.register('room-a', {
       ...base, liveActivityToken: 'old-card', liveActivityTokenObservedAt: 100,
@@ -1208,6 +1220,7 @@ describe('the registry', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
       liveActivityToken: '11',
     })
     registry.register('a', {
@@ -1216,6 +1229,7 @@ describe('the registry', () => {
       platform: 'ios',
       environment: 'sandbox',
       locale: 'en',
+      mutedKinds: [],
       liveActivityToken: '22',
     })
 

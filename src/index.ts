@@ -1878,6 +1878,10 @@ export async function startRelay(
             platform: device.platform,
             environment: device.environment,
             locale: device.locale,
+            // Read-only, and the first thing to check when one kind of
+            // notification is missing on a phone that gets the others: it says
+            // what this device asked not to be sent.
+            mutedKinds: device.mutedKinds,
             registeredAt: device.registeredAt,
           })),
           enabled: pushEnabled,

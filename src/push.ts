@@ -67,6 +67,16 @@ export interface PushDevice {
   readonly liveActivityStartToken: string | null
   /** Live Activity wire version. Missing registrations continue to mean v1. */
   readonly liveActivityVersion?: 1 | 2
+  /**
+   * Notification kinds the operator switched off on this phone.
+   *
+   * The setting lives in the app, but the app is not asked before iOS draws a
+   * banner while it is in the background -- so the only place the decision can
+   * be applied is here, at the sender. Absent or unusable means "nothing
+   * muted", never "refuse the device": a phone that loses its notifications
+   * because its mute list was mangled is a worse outcome than an extra banner.
+   */
+  readonly mutedKinds: readonly string[]
   readonly locale: string
   readonly registeredAt: number
 }
@@ -155,6 +165,12 @@ const MAX_DEVICE_ID_LENGTH = 200
 /** Devices one room may register. Generous for a household, bounded for a script. */
 const MAX_DEVICES_PER_ROOM = 16
 
+/** Longest accepted notification kind, in characters. Matches what a request may carry. */
+const MAX_MUTED_KIND_LENGTH = 32
+
+/** Muted kinds one registration may hold. Three kinds exist; the cap is for later ones. */
+const MAX_MUTED_KINDS = 8
+
 interface StoredActivitySnapshot {
   readonly snapshot: ActivityHostSnapshot
   readonly revision?: number
@@ -192,6 +208,7 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
     return null
   }
   if (typeof token !== 'string' || token === '') return null
+  const mutedKinds = readMutedKinds(record['mutedKinds'])
 
   const platform: PushPlatform = record['platform'] === 'android' ? 'android' : 'ios'
   if (platform === 'android') {
@@ -209,6 +226,7 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
       // than validated or refused.
       liveActivityToken: null,
       liveActivityStartToken: null,
+      mutedKinds,
       locale: typeof record['locale'] === 'string' ? record['locale'].slice(0, 32) : 'en',
     }
   }
@@ -234,6 +252,7 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
     liveActivityTokenObservedAt,
     liveActivityStartToken,
     liveActivityVersion: record['liveActivityVersion'] === 2 ? 2 : 1,
+    mutedKinds,
     locale: typeof record['locale'] === 'string' ? record['locale'].slice(0, 32) : 'en',
   }
 }
@@ -326,6 +345,39 @@ function readExceptDeviceIds(value: unknown): readonly string[] {
     if (ids.size >= MAX_DEVICES_PER_ROOM) break
   }
   return [...ids]
+}
+
+/**
+ * Narrow the kinds a phone switched off on itself.
+ *
+ * Treated exactly like {@link readExceptDeviceIds} in one respect: anything
+ * unreadable is an empty list rather than a refusal. This field is the phone's
+ * own setting, and a registration that was rejected over it would take every
+ * notification with it -- the operator would have muted one kind and lost all of
+ * them. The list is bounded (length per entry, number of entries) so a broken or
+ * hostile body cannot make the relay walk thousands of strings on every push,
+ * and deduplicated so the status endpoint shows one claim per kind.
+ *
+ * The values are deliberately **not** checked against a list of known kinds:
+ * `request.kind` is free-form on the wire, and a relay that hard-coded today's
+ * three kinds would have to be deployed again before a phone could mute a
+ * fourth. The host owns that whitelist, because it is the side that knows which
+ * kinds it emits.
+ *
+ * @param value - the field as it arrived.
+ * @returns the kinds to mute, or an empty list when the field is unusable.
+ */
+function readMutedKinds(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return []
+  const kinds = new Set<string>()
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const kind = entry.trim()
+    if (kind === '' || kind.length > MAX_MUTED_KIND_LENGTH) continue
+    kinds.add(kind)
+    if (kinds.size >= MAX_MUTED_KINDS) break
+  }
+  return [...kinds]
 }
 
 function readAllowedDeviceIds(value: unknown): readonly string[] | undefined | null {
@@ -941,6 +993,20 @@ export async function deliver(
 
   /** Deliver the alert to every device the plugin did not exclude. */
   async function deliverAlerts(): Promise<void> {
+    // A phone's own settings can switch a kind off, and that is a different
+    // question from `excluded`. `exceptDeviceIds` is the computer's belief that
+    // this phone's app is on screen, so the alert would be noise in the moment;
+    // `mutedKinds` is the operator having asked, in the app, never to receive
+    // that kind at all -- approval, question or turn end. It has to be honoured
+    // here because iOS draws a banner for a backgrounded app without asking it,
+    // and an app that is never asked cannot apply its own switch.
+    //
+    // Skipped and not counted: the tallies describe what the push service did
+    // with a notification it was asked to deliver, and a kind the operator
+    // muted was never a delivery that failed or a token to retire. Nothing is
+    // logged for the same reason -- the log is for operators diagnosing silence,
+    // and this silence was requested.
+    //
     // A phone can be registered twice: a reinstall or an account migration
     // mints a new device id while the APNs token still names the same physical
     // phone. `PushRegistry.register` normally folds that pair together, but that
@@ -951,11 +1017,13 @@ export async function deliver(
     //
     // Exclusion happens before that choice rather than after it, so an excluded
     // record can never win a token and send in place of the device the plugin
-    // meant to reach.
+    // meant to reach. A muted record is skipped in the same place for the same
+    // reason: it is not sending, so it must not claim the token either.
     const recipients: PushDevice[] = []
     const seenTokens = new Set<string>()
     for (const device of devices) {
-      if (excluded.has(device.deviceId) || seenTokens.has(device.token)) continue
+      if (excluded.has(device.deviceId) || device.mutedKinds.includes(request.kind)) continue
+      if (seenTokens.has(device.token)) continue
       seenTokens.add(device.token)
       recipients.push(device)
     }
@@ -1039,6 +1107,11 @@ export async function deliver(
    * visible, so an end event there is the least optional of all. Android is not
    * in this fan-out: it has no Live Activity, and its registration drops the
    * field.
+   *
+   * Nor by `mutedKinds`, and for a reason of the same shape: that list is about
+   * the banner, while this is the card the phone already drew. A mute that also
+   * stopped the end would leave a turn that finished counting on the Lock Screen
+   * with nothing left to reconcile it.
    *
    * A failure here is logged and otherwise forgotten. The tallies describe the
    * alert, and an activity token Apple has retired is not a reason for the computer's

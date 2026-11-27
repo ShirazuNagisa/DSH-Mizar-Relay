@@ -212,6 +212,7 @@ describe('payloads', () => {
         environment: 'sandbox',
         title: 'Permission needed',
         body: 'Bash · demo',
+        subtitle: '',
         threadId: 's1',
         collapseId: 'approval-s1-Bash',
         urgent: true,
@@ -238,6 +239,7 @@ describe('payloads', () => {
         environment: 'sandbox',
         title: 't',
         body: 'b',
+        subtitle: '',
         threadId: 's1',
         collapseId: '',
         urgent: true,
@@ -427,6 +429,7 @@ describe('delivery', () => {
       environment: 'sandbox',
       title: 'Task complete',
       body: 'demo',
+      subtitle: '',
       threadId: 's1',
       collapseId: 'turn-s1',
       urgent: false,
@@ -449,6 +452,57 @@ describe('delivery', () => {
       sessionId: 's1',
     })
 
+    await apple.close()
+  })
+
+  it('sends one alert when two records in a room share a token', async () => {
+    const apple = await fakeApple(() => ({ status: 200 }))
+    const key = testKey()
+    const registry = new PushRegistry()
+    registry.register('room-a', {
+      deviceId: 'phone-1',
+      token: 'aa',
+      platform: 'ios',
+      environment: 'sandbox',
+      locale: 'en',
+    })
+    // The registry normally folds these together on registration. A record
+    // replayed by an older host can still arrive with the duplicate already in
+    // it, so the delivery path has to keep the same promise on its own.
+    const devices = registry.devices.bind(registry)
+    registry.devices = () => [
+      ...devices('room-a'),
+      {
+        deviceId: 'phone-2',
+        token: 'aa',
+        platform: 'ios',
+        environment: 'sandbox',
+        liveActivityToken: null,
+        liveActivityStartToken: null,
+        locale: 'en',
+        registeredAt: Date.now(),
+      },
+    ]
+    const client = fakeClient(apple, key.pem)
+
+    const outcome = await deliver(
+      { registry, apns: client, fcm: null, log: () => {} },
+      'room-a',
+      {
+        kind: 'turn-complete',
+        title: 'Task complete',
+        body: 'demo',
+        subtitle: '',
+        sessionId: 's1',
+        threadId: 's1',
+        collapseId: '',
+        timeSensitive: false,
+        exceptDeviceIds: [],
+      },
+    )
+
+    expect(outcome).toMatchObject({ sent: 1, failed: 0, dropped: 0, enabled: true })
+    expect(apple.seen.map((request) => request.path)).toEqual(['/3/device/aa'])
     await apple.close()
   })
 
@@ -487,6 +541,7 @@ describe('delivery', () => {
         threadId: 's1',
         collapseId: 'approval-s1',
         timeSensitive: false,
+        subtitle: '',
         exceptDeviceIds: [],
       },
     )
@@ -527,6 +582,7 @@ describe('delivery', () => {
       threadId: 's1',
       collapseId: '',
       timeSensitive: false,
+      subtitle: '',
       exceptDeviceIds: [],
     })
 
@@ -571,6 +627,7 @@ describe('delivery', () => {
       threadId: 's1',
       collapseId: '',
       timeSensitive: false,
+      subtitle: '',
       exceptDeviceIds: [],
     })
 
@@ -621,6 +678,7 @@ describe('delivery', () => {
         threadId: 's1',
         collapseId: '',
         timeSensitive: false,
+        subtitle: '',
         exceptDeviceIds: [],
       },
     )
@@ -648,6 +706,7 @@ describe('delivery', () => {
       environment: 'sandbox',
       title: 't',
       body: 'b',
+      subtitle: '',
       threadId: 't',
       collapseId: '',
       urgent: true,
@@ -676,6 +735,7 @@ describe('delivery', () => {
       environment: 'production',
       title: 't',
       body: 'b',
+      subtitle: '',
       threadId: 't',
       collapseId: '',
       urgent: false,
@@ -705,6 +765,7 @@ describe('delivery', () => {
       environment: 'production',
       title: 't',
       body: 'x'.repeat(MAX_PAYLOAD_BYTES + 100),
+      subtitle: '',
       threadId: 't',
       collapseId: '',
       urgent: false,
@@ -760,6 +821,7 @@ describe('delivery', () => {
       threadId: 't',
       collapseId: '',
       timeSensitive: false,
+      subtitle: '',
       exceptDeviceIds: [],
     })
     expect(outcome.enabled).toBe(false)
@@ -794,6 +856,7 @@ describe('ending a Live Activity', () => {
     threadId: 's1',
     collapseId: '',
     timeSensitive: false,
+    subtitle: '',
     exceptDeviceIds: [] as string[],
     endLiveActivity: true,
   }
@@ -956,6 +1019,7 @@ describe('a provider token Apple will not accept', () => {
     environment: 'sandbox' as const,
     title: 'Task complete',
     body: 'demo',
+    subtitle: '',
     threadId: 's1',
     collapseId: '',
     urgent: false,
@@ -1257,6 +1321,16 @@ describe('request validation', () => {
     const long = readNotification({ title: 'x'.repeat(500), body: 'b', kind: 'approval' })
     expect(long?.title).toHaveLength(200)
     expect(long?.kind).toBe('approval')
+  })
+
+  it('reads a subtitle as trimmed text, capped at 120 characters', () => {
+    expect(readNotification({ title: 't', body: 'b' })?.subtitle).toBe('')
+    expect(
+      readNotification({ title: 't', body: 'b', subtitle: '  MacBook Pro · session-1  ' })?.subtitle,
+    ).toBe('MacBook Pro · session-1')
+    expect(
+      readNotification({ title: 't', body: 'b', subtitle: 'x'.repeat(140) })?.subtitle,
+    ).toHaveLength(120)
   })
 
   it('ignores an exclusion list it cannot read', () => {

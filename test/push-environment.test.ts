@@ -109,6 +109,7 @@ const notification: PushRequest = {
   threadId: 'session-1',
   collapseId: '',
   timeSensitive: false,
+  subtitle: '',
   endLiveActivity: true,
   exceptDeviceIds: [],
 }

@@ -344,6 +344,7 @@ describe('delivery', () => {
         threadId: 's1',
         collapseId: 'approval-s1',
         timeSensitive: false,
+        subtitle: '',
         exceptDeviceIds: [],
       },
     )
@@ -389,6 +390,7 @@ describe('delivery', () => {
         threadId: 't',
         collapseId: '',
         timeSensitive: false,
+        subtitle: '',
         exceptDeviceIds: [],
       },
     )
@@ -408,6 +410,7 @@ describe('delivery', () => {
         threadId: 't',
         collapseId: '',
         timeSensitive: false,
+        subtitle: '',
         exceptDeviceIds: [],
       },
     )

@@ -76,6 +76,14 @@ export interface PushRequest {
   readonly kind: string
   readonly title: string
   readonly body: string
+  /**
+   * Where the notification came from, shown under the title.
+   *
+   * A phone can be paired to more than one computer and a computer can have
+   * several sessions waiting, so the title alone does not say which one the
+   * banner is about. Empty when the computer has nothing useful to add.
+   */
+  readonly subtitle: string
   readonly sessionId: string | null
   readonly threadId: string
   readonly collapseId: string
@@ -264,6 +272,7 @@ export function readNotification(value: unknown): PushRequest | null {
   const record = value as Record<string, unknown>
   const title = record['title']
   const body = record['body']
+  const subtitle = record['subtitle']
   if (typeof title !== 'string' || title === '') return null
   if (typeof body !== 'string') return null
   const snapshotVersion = record['snapshotVersion']
@@ -279,6 +288,7 @@ export function readNotification(value: unknown): PushRequest | null {
     kind: typeof record['kind'] === 'string' ? record['kind'].slice(0, 32) : 'unknown',
     title: title.slice(0, 200),
     body: body.slice(0, 400),
+    subtitle: typeof subtitle === 'string' ? subtitle.trim().slice(0, 120) : '',
     sessionId: typeof sessionId === 'string' && sessionId !== '' ? sessionId.slice(0, 200) : null,
     threadId: typeof record['threadId'] === 'string' ? record['threadId'].slice(0, 200) : 'mizar',
     collapseId: typeof record['collapseId'] === 'string' ? record['collapseId'].slice(0, 64) : '',
@@ -931,9 +941,26 @@ export async function deliver(
 
   /** Deliver the alert to every device the plugin did not exclude. */
   async function deliverAlerts(): Promise<void> {
+    // A phone can be registered twice: a reinstall or an account migration
+    // mints a new device id while the APNs token still names the same physical
+    // phone. `PushRegistry.register` normally folds that pair together, but that
+    // is a property of one write path, not of this fan-out -- if both records
+    // are here, sending to each puts two identical banners on one Lock Screen.
+    // The token is the address that matters, so keep the first record for each
+    // and let later ones fall through with no request.
+    //
+    // Exclusion happens before that choice rather than after it, so an excluded
+    // record can never win a token and send in place of the device the plugin
+    // meant to reach.
+    const recipients: PushDevice[] = []
+    const seenTokens = new Set<string>()
+    for (const device of devices) {
+      if (excluded.has(device.deviceId) || seenTokens.has(device.token)) continue
+      seenTokens.add(device.token)
+      recipients.push(device)
+    }
     await Promise.all(
-      devices
-        .filter((device) => !excluded.has(device.deviceId))
+      recipients
         .map(async (device): Promise<void> => {
           // An approval or a question is blocking a turn, and the operator waking
           // up to it late is the same as not being told.
@@ -968,6 +995,7 @@ export async function deliver(
               deviceToken: device.token,
               title: request.title,
               body: request.body,
+              subtitle: request.subtitle,
               threadId: request.threadId,
               collapseId: request.collapseId,
               urgent,

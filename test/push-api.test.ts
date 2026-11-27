@@ -660,6 +660,55 @@ describe('notifying a room', () => {
     })
   })
 
+  it('carries a subtitle inside the alert, and omits an empty one', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-1',
+      token: 'deadbeef',
+      environment: 'sandbox',
+    })
+
+    await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      subtitle: '  MacBook Pro · session-1  ',
+    })
+    const withSubtitle = JSON.parse(received[0]?.body ?? '{}') as {
+      aps: { alert: Record<string, unknown> }
+    }
+    expect(withSubtitle.aps.alert.subtitle).toBe('MacBook Pro · session-1')
+    // APNs reads `subtitle` from the alert dictionary; a top-level copy is
+    // ignored, so the wire shape is asserted rather than just its presence.
+    expect(withSubtitle).not.toHaveProperty('subtitle')
+
+    received = []
+    await post(base, '/push/v1/notify', MAC_A, notification)
+    const withoutSubtitle = JSON.parse(received[0]?.body ?? '{}') as {
+      aps: { alert: Record<string, unknown> }
+    }
+    expect(withoutSubtitle.aps.alert).not.toHaveProperty('subtitle')
+  })
+
+  it('does not send twice for two registrations of the same token', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    // A reinstall can leave the computer with two ids for one phone while the
+    // APNs token stays the same physical address. Either record being stored is
+    // harmless; notifying both is the same banner twice on one Lock Screen.
+    for (const deviceId of ['phone-old', 'phone-new']) {
+      const registered = await post(base, '/push/v1/register', MAC_A, {
+        deviceId,
+        token: 'deadbeef',
+        environment: 'sandbox',
+      })
+      expect(registered.status).toBe(200)
+    }
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, notification)
+    expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0, dropped: 0 })
+    expect(received.map((entry) => entry.path)).toEqual(['/3/device/deadbeef'])
+  })
+
   it('sends each device to the Apple its own token belongs to', async () => {
     const authority = await startFakeApple()
     const base = await boot(authority)

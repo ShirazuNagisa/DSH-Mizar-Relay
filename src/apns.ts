@@ -95,6 +95,15 @@ export interface ApnsNotification {
   readonly environment: ApnsEnvironment
   readonly title: string
   readonly body: string
+  /**
+   * The line under the title, shown only inside `aps.alert`.
+   *
+   * APNs reads `subtitle` from the alert dictionary, not from the payload top
+   * level, and an empty one is a line the notification does not have rather
+   * than a line that says nothing -- so callers may omit it and the payload
+   * leaves it out.
+   */
+  readonly subtitle?: string
   /** What the phone groups notifications under. */
   readonly threadId: string
   /** Replaces an earlier notification with the same id. */
@@ -301,7 +310,13 @@ export function buildPayload(
 ): Record<string, unknown> {
   return {
     aps: {
-      alert: { title: notification.title, body: notification.body },
+      alert: {
+        title: notification.title,
+        body: notification.body,
+        ...(notification.subtitle === undefined || notification.subtitle === ''
+          ? {}
+          : { subtitle: notification.subtitle }),
+      },
       sound: 'default',
       'thread-id': notification.threadId,
       ...(timeSensitive ? { 'interruption-level': 'time-sensitive' } : {}),

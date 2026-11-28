@@ -56,6 +56,8 @@ import { handleDatasetIngest } from './dataset/ingest.js'
 import { lanCaFromEnvironment, type LanCA } from './accounts/lan.js'
 import { handleDatasetReceive } from './dataset/receive.js'
 import { parseJsonObject, readBody, writeHtml, writeJson } from './http.js'
+import { handleStash } from './stash/api.js'
+import { StashStore } from './stash/store.js'
 import { handleMailRequest, MAIL_PATH } from './mail/api.js'
 import { MailClient } from './mail/client.js'
 import { MailService } from './mail/service.js'
@@ -125,6 +127,8 @@ export interface RelayDependencies {
   readonly appstoreRoots?: readonly string[]
   /** The account CA for LAN device certificates; absent leaves LAN off. */
   readonly lanCA?: LanCA | null
+  /** Where the offline stash lives; tests point it at a temporary directory. */
+  readonly stashDataDir?: string
 }
 
 /** The headers worth carrying to the computer: everything that describes the request. */
@@ -637,6 +641,62 @@ export async function startRelay(
     if (ipKey !== null) ipQuota.charge(ipKey, bytes)
   }
 
+  /** Who one request is metered as. */
+  interface RequestAdmission {
+    readonly ipKey: string | null
+    readonly identityKey: string
+  }
+
+  /**
+   * Work out who is paying for a request and admit it.
+   *
+   * Shared by the tunnel replay path and the offline stash so both meter the
+   * same way: a gate-verified account hash when there is one, then the same
+   * header/address fallback, then the identity meter before the address meter.
+   * Duplicating this for the stash would be a second copy of the one rule that
+   * decides who pays.
+   *
+   * @param request - the request being priced.
+   * @param room - the room from the path.
+   * @param bytes - body bytes about to be carried, `0` for a bare request.
+   * @param verifiedHash - the token hash the paid gate verified, or `null`.
+   * @returns the identity to charge and the admission decision.
+   */
+  function admitRequest(
+    request: IncomingMessage,
+    room: string,
+    bytes: number,
+    verifiedHash: string | null,
+  ): { admission: RequestAdmission; decision: QuotaDecision } {
+    const peer = clientAddress(request.socket.remoteAddress, request.headers, config.trustProxy !== false)
+    const identity =
+      verifiedHash === null
+        ? identityFor(request.headers, {
+            room,
+            peer,
+            userAgent: request.headers['user-agent'] ?? '',
+          })
+        : { kind: 'account' as const, hash: verifiedHash, key: `account:${verifiedHash}` }
+    const ipKey = addressKey(peer, verifiedHash)
+    return {
+      admission: { ipKey, identityKey: identity.key },
+      decision: admitBytes(ipKey, identity.key, bytes),
+    }
+  }
+
+  /** Answer a request the data-plane meter refused. */
+  function refuseQuota(response: ServerResponse, decision: QuotaDecision): void {
+    response.setHeader('retry-after', String(decision.retryAfterSeconds ?? 60))
+    response.setHeader('x-mizar-quota', decision.reason ?? 'rate')
+    writeJson(response, 429, {
+      error: 'QUOTA_EXCEEDED',
+      message:
+        decision.reason === 'budget'
+          ? 'this account has spent its daily traffic allowance'
+          : 'too many requests from this account',
+    })
+  }
+
   /**
    * The shared secret every internal caller presents.
    *
@@ -1048,6 +1108,85 @@ export async function startRelay(
     return user
   }
 
+  /**
+   * The two account doors every room request walks through.
+   *
+   * Extracted from `handleHttp` unchanged so the stash can reuse it from its own
+   * branch. The order the two run in is not important to either, but the fact
+   * that *both* run is: the mailbox holds conversation data and gets no more
+   * exemption from the sign-in and paid gates than a live request does.
+   *
+   * @param request - the request.
+   * @param response - where a refusal is written.
+   * @param split - the room path, for the gate's own exemptions.
+   * @returns the gate decision, or `null` after a refusal was written.
+   */
+  async function roomGate(
+    request: IncomingMessage,
+    response: ServerResponse,
+    split: { readonly room: string; readonly path: string },
+  ): Promise<{ readonly decision: GateDecision | null } | null> {
+    // A relay that carries no anonymous traffic refuses the request before it
+    // reads anything. This is separate from the paid gate: it is about having an
+    // account at all, not about what that account pays.
+    if (accountsConfig?.requireSession === true) {
+      const session = request.headers['x-mizar-session']
+      const deviceId = request.headers['x-mizar-client-id']
+      const valid =
+        typeof session === 'string' &&
+        session !== '' &&
+        (await verifySession(
+          session,
+          typeof deviceId === 'string' ? deviceId : null,
+        )) !== null
+      if (!valid) {
+        writeJson(response, 401, {
+          error: 'SIGN_IN_REQUIRED',
+          message: 'this relay carries no anonymous traffic; sign in first',
+        })
+        return null
+      }
+    }
+
+    // The paywall, before a single byte is read from the body: an unpaid caller
+    // should cost the relay a header parse and a map lookup, not a megabyte.
+    // `/hello` and `/pair` are exempt -- they are the handshake a phone needs
+    // *before* it has an account, and neither carries conversation traffic.
+    const gateDecision =
+      paidGate === null || isGateExempt(split.path) ? null : paidGate.authorize(request.headers)
+    if (gateDecision !== null && !gateDecision.allowed) {
+      refuseGate(response, gateDecision)
+      return null
+    }
+    return { decision: gateDecision }
+  }
+
+  /**
+   * The closed-relay gate: which accounts this instance carries at all.
+   *
+   * A lab relay exists to be used by one person, so it refuses everyone else at
+   * the door instead of relying on a secret path. The check resolves the phone's
+   * session against the account service (upstream when this relay owns no
+   * accounts) and compares the email on the answer; a session that cannot be
+   * resolved is a refusal, never a pass.
+   *
+   * @param request - the request whose session header is being checked.
+   * @returns whether the caller may use this relay.
+   */
+  const devAllowed = async (request: IncomingMessage, path: string): Promise<boolean> => {
+    const emails = config.devAccess?.allowedEmails
+    if (emails === undefined || emails.length === 0) return true
+    // The pre-pairing handshake is exempt for the same reason the paywall
+    // exempts it: the phone has no device yet, so it cannot have been told
+    // anything by this computer. The code it presents is what closes that gap.
+    if (isGateExempt(path)) return true
+    const session = request.headers['x-mizar-session']
+    if (typeof session !== 'string' || session === '') return false
+    const user = await verifySession(session, clientIdOf(request))
+    const email = user?.email?.trim().toLowerCase()
+    return email !== undefined && email !== '' && emails.includes(email)
+  }
+
   /** `GET /account/v1/desktops` — the user's computers, by whether they are here. */
   const serveLocalDesktops = async (
     request: IncomingMessage,
@@ -1339,6 +1478,52 @@ export async function startRelay(
     )
   }
 
+  // The offline stash. Its data directory follows the relay's other stores, and
+  // it is created on every deployment rather than behind a switch: the clients
+  // probe it by asking for it, and a relay that answers 404 is simply one with
+  // no mailbox. A self-hosted relay has no account service but must still carry
+  // the mailbox, which is why this is not under `accounts.enabled`.
+  let stash: StashStore | null = null
+  /** Bundles dropped by the most recent stash sweep (start-up sweep included). */
+  let stashSwept = 0
+  try {
+    stash = await StashStore.open({
+      dataDir: deps.stashDataDir ?? accountsConfig?.dataDir ?? selfHost?.dataDir ?? './data',
+      now: clock,
+      log,
+    })
+    // Clean up once at start-up, then keep the filesystem bounded.
+    const startupSweep = await stash.sweep()
+    stashSwept = startupSweep.expired + startupSweep.evicted
+  } catch (error) {
+    // A mailbox that cannot be opened is a feature that is off, not a relay
+    // that cannot carry tunnels. The clients already treat 404 as "this relay
+    // has no stash" and fall back silently.
+    const code = (error as { code?: string }).code ?? 'store'
+    log(`stash: off — the mailbox directory could not be opened (${code})`)
+    stash = null
+  }
+  let stashSweeper: NodeJS.Timeout | null = null
+  if (stash !== null) {
+    const mailbox = stash
+    const recordStashSweep = (result: { expired: number; evicted: number }): void => {
+      stashSwept = result.expired + result.evicted
+    }
+    // Unref'd so a test or a `node -e` that starts a relay can still exit.
+    stashSweeper = setInterval(() => {
+      void mailbox
+        .sweep()
+        .then((result) => {
+          recordStashSweep(result)
+          if (result.expired > 0 || result.evicted > 0) {
+            log(`stash: dropped ${result.expired} expired and ${result.evicted} over-limit bundle(s)`)
+          }
+        })
+        .catch(() => log('stash: the periodic cleanup failed'))
+    }, 60_000)
+    stashSweeper.unref?.()
+  }
+
   const server: Server = createServer((request, response) => {
     void handleHttp(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
@@ -1411,6 +1596,9 @@ export async function startRelay(
         // Whether this relay can mail, and what is waiting. `null` on a relay
         // that neither sends nor asks the other one to.
         mail: mailService?.status ?? (mailClient === null ? null : { role: 'client' }),
+        stashCount: stash?.totals().count ?? 0,
+        stashBytes: stash?.totals().bytes ?? 0,
+        stashSwept,
       })
       return
     }
@@ -1548,6 +1736,58 @@ export async function startRelay(
       return
     }
 
+    // The offline stash is answered here, *before* the tunnel's alive check.
+    // A phone pulls precisely when its computer is offline, so the check that
+    // makes an absent computer a 404 would also make a full mailbox a 404. The
+    // two gates still run first, in the same order and with the same answers as
+    // the replay path below.
+    if (split.path.startsWith('/stash/v1/')) {
+      if (stash === null) {
+        writeJson(response, 404, { error: 'not found' })
+        return
+      }
+      const gates = await roomGate(request, response, split)
+      if (gates === null) return
+      const verifiedHash =
+        gates.decision !== null && gates.decision.allowed && gates.decision.tokenHash !== ''
+          ? gates.decision.tokenHash
+          : null
+      await handleStash(
+        {
+          store: stash,
+          maxBodyBytes: config.maxBodyBytes,
+          now: clock,
+          log,
+          tunnelRoomOf,
+          admit: (stashRequest, stashResponse, room, bytes) => {
+            const { admission, decision } = admitRequest(stashRequest, room, bytes, verifiedHash)
+            if (!decision.allowed) {
+              refuseQuota(stashResponse, decision)
+              return null
+            }
+            return admission
+          },
+          charge: (meter, bytes) => chargeBytes(meter.ipKey, meter.identityKey, bytes),
+        },
+        request,
+        response,
+        split,
+        parsedUrl.searchParams,
+      )
+      return
+    }
+
+    // A closed instance answers only its owner's account. This runs before the
+    // room's existence is looked at, so a stranger cannot even learn whether a
+    // computer is online here.
+    if (!(await devAllowed(request, split.path))) {
+      writeJson(response, 401, {
+        error: 'SIGN_IN_REQUIRED',
+        message: 'this relay carries one account only',
+      })
+      return
+    }
+
     // The same answer whether the room is empty or was never issued. Distinguishing
     // them would let anyone enumerate which computers are currently online.
     const tunnel = rooms.get(split.room)
@@ -1556,40 +1796,10 @@ export async function startRelay(
       return
     }
 
-    // A relay that carries no anonymous traffic refuses the request before it
-    // reads anything. This is separate from the paid gate: it is about having an
-    // account at all, not about what that account pays.
-    if (accountsConfig?.requireSession === true) {
-      const session = request.headers['x-mizar-session']
-      const deviceId = request.headers['x-mizar-client-id']
-      const valid =
-        typeof session === 'string' &&
-        session !== '' &&
-        (await verifySession(
-          session,
-          typeof deviceId === 'string' ? deviceId : null,
-        )) !== null
-      if (!valid) {
-        writeJson(response, 401, {
-          error: 'SIGN_IN_REQUIRED',
-          message: 'this relay carries no anonymous traffic; sign in first',
-        })
-        return
-      }
-    }
+    const gates = await roomGate(request, response, split)
+    if (gates === null) return
+    const gateDecision = gates.decision
 
-    // The paywall, before a single byte is read from the body: an unpaid caller
-    // should cost the relay a header parse and a map lookup, not a megabyte.
-    // `/hello` and `/pair` are exempt -- they are the handshake a phone needs
-    // *before* it has an account, and neither carries conversation traffic.
-    const gateDecision =
-      paidGate === null || isGateExempt(split.path) ? null : paidGate.authorize(request.headers)
-    if (gateDecision !== null && !gateDecision.allowed) {
-      refuseGate(response, gateDecision)
-      return
-    }
-
-    const peer = clientAddress(request.socket.remoteAddress, request.headers, config.trustProxy !== false)
     // A token the gate verified is a better identity than the `x-mizar-account`
     // hash the phone claims: one cannot be spoofed, the other can, and the hash
     // is what decides which account pays for these bytes.
@@ -1597,15 +1807,6 @@ export async function startRelay(
       gateDecision !== null && gateDecision.allowed && gateDecision.tokenHash !== ''
         ? gateDecision.tokenHash
         : null
-    const identity =
-      verifiedHash === null
-        ? identityFor(request.headers, {
-            room: split.room,
-            peer,
-            userAgent: request.headers['user-agent'] ?? '',
-          })
-        : { kind: 'account' as const, hash: verifiedHash, key: `account:${verifiedHash}` }
-    const ipKey = addressKey(peer, verifiedHash)
     const body = await readBody(request, config.maxBodyBytes)
     if (body === null) {
       writeJson(response, 413, { error: 'request body too large' })
@@ -1616,20 +1817,13 @@ export async function startRelay(
     // a map lookup and refuses an over-quota caller here rather than after the
     // megabyte has crossed the uplink; the byte count is the request body plus
     // the answer the relay already knows it will carry.
-    const decision = admitBytes(ipKey, identity.key, body.length)
+    const { admission, decision } = admitRequest(request, split.room, body.length, verifiedHash)
     if (!decision.allowed) {
-      const status = 429
-      response.setHeader('retry-after', String(decision.retryAfterSeconds ?? 60))
-      response.setHeader('x-mizar-quota', decision.reason ?? 'rate')
-      writeJson(response, status, {
-        error: 'QUOTA_EXCEEDED',
-        message:
-          decision.reason === 'budget'
-            ? 'this account has spent its daily traffic allowance'
-            : 'too many requests from this account',
-      })
+      refuseQuota(response, decision)
       return
     }
+    const ipKey = admission.ipKey
+    const identityKey = admission.identityKey
 
     try {
       const result = await tunnel.request(
@@ -1654,11 +1848,11 @@ export async function startRelay(
         return
       }
       const payload = result.body === null ? Buffer.alloc(0) : Buffer.from(result.body, 'base64')
-      traffic.record(identity.key, body.length, carried)
+      traffic.record(identityKey, body.length, carried)
       // The answer's bytes were not known at admission time, so they are charged
       // after the fact. The budget still refuses the *next* request once it is
       // spent; nothing already delivered is recalled.
-      chargeBytes(ipKey, identity.key, carried)
+      chargeBytes(ipKey, identityKey, carried)
       response.writeHead(result.status, {
         ...result.headers,
         'content-length': String(payload.length),
@@ -1752,6 +1946,27 @@ export async function startRelay(
   }
 
   /**
+   * The room a request's tunnel credential owns, or `null` when it presents
+   * nothing this relay accepts.
+   *
+   * The same rule as the tunnel upgrade: any well-formed credential on an open
+   * relay, only a configured one otherwise. Extracted because push, the stash
+   * and the device-revocation endpoint all need it and a fourth inline copy is
+   * where the rules start to disagree.
+   *
+   * @param request - the request.
+   * @returns the room, or `null`.
+   */
+  function tunnelRoomOf(request: IncomingMessage): string | null {
+    const presented = bearerToken(request)
+    if (presented === null || presented.length < 16) return null
+    if (config.tokens.length > 0 && !config.tokens.some((token) => secretsEqual(token, presented))) {
+      return null
+    }
+    return deriveRoom(presented)
+  }
+
+  /**
    * Answer one push request.
    *
    * Authenticated by the tunnel credential, and the room is derived from it --
@@ -1769,16 +1984,11 @@ export async function startRelay(
     response: ServerResponse,
     path: string,
   ): Promise<void> {
-    const presented = bearerToken(request)
-    const known =
-      presented !== null &&
-      presented.length >= 16 &&
-      (config.tokens.length === 0 || config.tokens.some((token) => secretsEqual(token, presented)))
-    if (!known || presented === null) {
+    const room = tunnelRoomOf(request)
+    if (room === null) {
       writeJson(response, 401, { error: 'a tunnel credential is required' })
       return
     }
-    const room = deriveRoom(presented)
 
     const raw = await readBody(request, MAX_PUSH_BODY_BYTES)
     if (raw === null) {
@@ -1958,9 +2168,35 @@ export async function startRelay(
       return
     }
 
-    const split = splitRoomPath(url)
+    // The room socket is the only branch that may need an account answer, so it
+    // is the only one lifted into an async function. A caller that fails the
+    // check is answered and dropped; nothing upstream is disturbed.
+    void handleRoomUpgrade(request, socket, head).catch(() => {
+      if (!socket.destroyed) socket.destroy()
+    })
+  })
+
+  /**
+   * One phone's session socket, after the two fixed endpoints were ruled out.
+   *
+   * Asynchronous because the closed-relay gate resolves a session against the
+   * account service, and a refusal has to happen before a slot is taken or the
+   * computer is asked to open anything.
+   */
+  async function handleRoomUpgrade(
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): Promise<void> {
+    const split = splitRoomPath(request.url ?? '/')
     if (split === null) {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+      socket.destroy()
+      return
+    }
+
+    if (!(await devAllowed(request, split.path))) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n')
       socket.destroy()
       return
     }
@@ -2182,7 +2418,7 @@ export async function startRelay(
         socket.destroy()
       }
     }
-  })
+  }
 
   /** Move bytes between a phone WebSocket and its tunnel stream. */
   function bridgePhone(
@@ -2538,6 +2774,7 @@ export async function startRelay(
     internalPort: internalBoundPort,
     close: async () => {
       clearInterval(sweeper)
+      if (stashSweeper !== null) clearInterval(stashSweeper)
       await traffic.close()
       await mailService?.close()
       await accountStore?.close()

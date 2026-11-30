@@ -31,7 +31,7 @@ token（各只打印一次），写 systemd 服务与每日自动更新 timer，
 `https://<域名>/`：状态、连接步骤、更新、排错都在那一页。
 
 - 客户端在「服务器」里选自建，填域名 + PIN；手机再从在线电脑列表里选电脑，输入电脑上
-  显示的 6 位配对码。
+  显示的配对码。
 - 更新来自 GitHub Releases：校验 `SHA256SUMS`、失败自动回滚、永远不动配置与数据。
 - 完整参数、配置块、端点、轮换与排错：[docs/self-hosting.md](docs/self-hosting.md)。
 

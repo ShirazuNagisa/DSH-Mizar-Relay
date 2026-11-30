@@ -13,8 +13,23 @@ import type { ApnsConfig } from './apns.js'
 import type { FcmConfig } from './fcm.js'
 
 /** How the relay is configured. */
+/** Which accounts a closed (laboratory) relay carries. */
+export interface DevAccessConfig {
+  /** Lowercase account emails. An empty list means "not a closed relay". */
+  readonly allowedEmails: readonly string[]
+}
+
 export interface RelayConfig {
   /** Port the plain-HTTP server listens on. TLS is the reverse proxy's job. */
+  /**
+   * A closed relay's guest list, by account email.
+   *
+   * Absent on every normal instance: a relay that carries the public opens its
+   * rooms to anyone the paywall allows. A lab relay sets this so that only the
+   * named accounts may reach its rooms at all; the check resolves the phone's
+   * session against the account service and compares the email on the answer.
+   */
+  readonly devAccess?: DevAccessConfig | null
   readonly port: number
   /** Interface to bind. Loopback by default, because nginx sits in front. */
   readonly host: string
@@ -700,6 +715,18 @@ export function loadConfig(
   // it: only the paid relay gates, and only when it also owns the account store.
   const role = readRole(pick(env['MIZAR_RELAY_ROLE'], file.role, 0))
 
+  // A closed relay names its accounts in one comma-separated value. Empty means
+  // the instance is open, which is what every production relay is.
+  const devEmails = pick(
+    env['MIZAR_DEV_ALLOWED_EMAILS'],
+    ((file as { devAccess?: { allowedEmails?: string[] } }).devAccess?.allowedEmails ?? []).join(','),
+    '',
+  )
+    .split(',')
+    .map((email) => email.trim().toLowerCase())
+    .filter((email) => email !== '')
+  const devAccess = devEmails.length === 0 ? null : { allowedEmails: devEmails }
+
   return {
     port: Number(pick(env['MIZAR_RELAY_PORT'], file.port, 8787)),
     host: pick(env['MIZAR_RELAY_HOST'], file.host, '127.0.0.1'),
@@ -719,6 +746,7 @@ export function loadConfig(
     apns: readApns(env, file.apns ?? null),
     fcm: readFcm(env, (file.fcm ?? null) as FcmFileConfig | null),
     role,
+    devAccess,
     accounts: readAccounts(env, (file.accounts ?? null) as AccountsFileConfig | null, role),
     dataset: readDataset(env, (file.dataset ?? null) as DatasetFileConfig | null),
     abuse: readAbuse(env, (file.abuse ?? null) as AbuseFileConfig | null),
@@ -1115,7 +1143,15 @@ function readAccounts(
   file: AccountsFileConfig | null,
   role: 0 | 1,
 ): AccountsConfig | null {
-  if (file === null) return null
+  // A relay that carries one account's traffic without owning a store still
+  // needs this block: it is where the upstream account service is named. An
+  // environment that sets only `MIZAR_ACCOUNTS_UPSTREAM` therefore counts as
+  // the section, instead of needing an otherwise-empty file to exist.
+  if (file === null) {
+    const upstream = (env['MIZAR_ACCOUNTS_UPSTREAM'] ?? '').trim()
+    if (upstream === '') return null
+    file = {}
+  }
   const pick = <T>(fromEnv: string | undefined, fromFile: T | undefined, fallback: T): T =>
     fromEnv !== undefined && fromEnv !== '' ? (fromEnv as unknown as T) : (fromFile ?? fallback)
   const commaList = (value: string, fallback: readonly string[]): readonly string[] => {

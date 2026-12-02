@@ -25,7 +25,7 @@
  * @module dsh-mizar-relay/push
  */
 import type { ApnsClient, ApnsEnvironment, ApnsNotification, ApnsResult } from './apns.js'
-import type { FcmClient, FcmNotification, FcmResult } from './fcm.js'
+import type { FcmAndroidV1Message, FcmClient, FcmMessage, FcmResult } from './fcm.js'
 import { aggregateActivity, type ActivityHostSnapshot, type AggregatedActivityContentState } from './activity-aggregate.js'
 
 /** Which push service a device's token belongs to. */
@@ -37,6 +37,13 @@ export interface PushDevice {
   readonly token: string
   /** Which service the token belongs to, and therefore which client sends it. */
   readonly platform: PushPlatform
+  /**
+   * Android's data-only wire capability.
+   *
+   * Missing means the registration predates the versioned Android protocol and
+   * keeps receiving the legacy notification+data message.
+   */
+  readonly androidPushVersion?: 1
   /**
    * Which APNs the token belongs to, for an iOS device.
    *
@@ -112,6 +119,23 @@ export interface PushRequest {
   readonly snapshotVersion?: 2
   readonly sentAt?: number
   readonly revision?: number
+  /** Canonical host that produced this alert. */
+  readonly hostId?: string
+  /** Stable across retries of the same alert. */
+  readonly eventId?: string
+  /** Approval identity, when `kind` is approval. */
+  readonly requestId?: string
+  /** Question identity, when `kind` is question. */
+  readonly callId?: string
+  /** Terminal outcome for a completed turn. */
+  readonly reason?: 'completed' | 'interrupted'
+  /**
+   * Android v1 devices authorized to receive this alert.
+   *
+   * Missing keeps the legacy broadcast behavior. `null` means the producer sent
+   * a malformed audience and Android v1 must not receive the alert.
+   */
+  readonly androidAllowedDeviceIds?: readonly string[] | null
   /**
    * Devices the plugin has already decided are looking at the app.
    *
@@ -226,6 +250,7 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
       // than validated or refused.
       liveActivityToken: null,
       liveActivityStartToken: null,
+      ...(record['androidPushVersion'] === 1 ? { androidPushVersion: 1 as const } : {}),
       mutedKinds,
       locale: typeof record['locale'] === 'string' ? record['locale'].slice(0, 32) : 'en',
     }
@@ -297,10 +322,18 @@ export function readNotification(value: unknown): PushRequest | null {
   const snapshotVersion = record['snapshotVersion']
   const sentAt = record['sentAt']
   const revision = record['revision']
+  const hostId = record['hostId']
+  const eventId = record['eventId']
+  const requestId = record['requestId']
+  const callId = record['callId']
+  const reason = record['reason']
+  const androidAllowedDeviceIds = readAllowedDeviceIds(record['allowedDeviceIds'])
   const isV2End = snapshotVersion !== undefined
   if (isV2End && snapshotVersion !== 2) return null
-  if (isV2End && (typeof sentAt !== 'number' || !Number.isFinite(sentAt) || sentAt <= 0)) return null
-  if (isV2End && revision !== undefined &&
+  if (sentAt !== undefined &&
+    (typeof sentAt !== 'number' || !Number.isFinite(sentAt) || sentAt <= 0)) return null
+  if (isV2End && typeof sentAt !== 'number') return null
+  if (revision !== undefined &&
     (!Number.isSafeInteger(revision) || (revision as number) < 0)) return null
   const sessionId = record['sessionId']
   return {
@@ -315,10 +348,101 @@ export function readNotification(value: unknown): PushRequest | null {
     endLiveActivity: record['endLiveActivity'] === true,
     ...(isV2End ? {
       snapshotVersion: 2 as const,
-      sentAt: sentAt as number,
-      ...(typeof revision === 'number' ? { revision } : {}),
     } : {}),
+    ...(typeof sentAt === 'number' ? { sentAt } : {}),
+    ...(typeof revision === 'number' ? { revision } : {}),
+    ...(typeof hostId === 'string' && hostId !== ''
+      ? { hostId: hostId.slice(0, MAX_ACTIVITY_ID_LENGTH) }
+      : {}),
+    ...(typeof eventId === 'string' && eventId !== ''
+      ? { eventId: eventId.slice(0, MAX_ACTIVITY_ID_LENGTH) }
+      : {}),
+    ...(typeof requestId === 'string' && requestId !== ''
+      ? { requestId: requestId.slice(0, MAX_ACTIVITY_ID_LENGTH) }
+      : {}),
+    ...(typeof callId === 'string' && callId !== ''
+      ? { callId: callId.slice(0, MAX_ACTIVITY_ID_LENGTH) }
+      : {}),
+    ...(reason === 'completed' || reason === 'interrupted' ? { reason } : {}),
+    ...(androidAllowedDeviceIds === undefined ? {} : { androidAllowedDeviceIds }),
     exceptDeviceIds: readExceptDeviceIds(record['exceptDeviceIds']),
+  }
+}
+
+function androidAlertKind(kind: string): string {
+  return kind === 'turn_end' ? 'turn-complete' : kind
+}
+
+function androidAlertMessage(
+  request: PushRequest,
+  device: PushDevice,
+): FcmAndroidV1Message | null {
+  if (
+    request.hostId === undefined ||
+    request.eventId === undefined ||
+    request.sentAt === undefined
+  ) {
+    return null
+  }
+  const data: Record<string, string> = {
+    schema: 'android-push-v1',
+    type: 'alert',
+    hostId: request.hostId,
+    deviceId: device.deviceId,
+    eventId: request.eventId,
+    sentAt: String(request.sentAt),
+    kind: androidAlertKind(request.kind),
+    title: request.title,
+    body: request.body,
+  }
+  if (request.revision !== undefined) data['revision'] = String(request.revision)
+  if (request.sessionId !== null) data['sessionId'] = request.sessionId
+  if (request.requestId !== undefined) data['requestId'] = request.requestId
+  if (request.callId !== undefined) data['callId'] = request.callId
+  if (request.reason !== undefined) data['reason'] = request.reason
+  return {
+    deviceToken: device.token,
+    data,
+    urgent: request.kind === 'approval' || request.kind === 'question' || request.timeSensitive,
+    // Stable collapse behavior is useful, while the event identity remains its
+    // own field. A retry therefore changes neither, and an activity reducer can
+    // still distinguish two alerts that legitimately share a collapse key.
+    collapseId: request.collapseId === ''
+      ? `android-alert:${request.kind}`
+      : `android-alert:${request.collapseId}`,
+  }
+}
+
+function androidActivityMessage(
+  device: PushDevice,
+  event: {
+    readonly hostId: string
+    readonly eventId: string
+    readonly sentAt: number
+    readonly revision: number
+    readonly state: 'active' | 'idle'
+    readonly sessionId?: string
+    readonly title?: string
+    readonly startedAt?: number
+  },
+): FcmAndroidV1Message {
+  return {
+    deviceToken: device.token,
+    data: {
+      schema: 'android-push-v1',
+      type: 'activity',
+      hostId: event.hostId,
+      deviceId: device.deviceId,
+      eventId: event.eventId,
+      sentAt: String(event.sentAt),
+      revision: String(event.revision),
+      state: event.state,
+      ...(event.sessionId === undefined ? {} : { sessionId: event.sessionId }),
+      ...(event.title === undefined ? {} : { title: event.title }),
+      ...(event.startedAt === undefined ? {} : { startedAt: String(event.startedAt) }),
+    },
+    urgent: true,
+    collapseId: `android-activity:${event.hostId}`,
   }
 }
 
@@ -528,18 +652,31 @@ export class PushRegistry {
           .map((device) => device.deviceId),
       )
       if (deviceIds.size === 0) continue
-      const snapshot = this.#activitySnapshots.get(room)?.snapshot
-      if (snapshot === undefined) continue
-      const allows = (allowedDeviceIds: readonly string[] | undefined): boolean =>
-        allowedDeviceIds === undefined || allowedDeviceIds.some((deviceId) => deviceIds.has(deviceId))
-      snapshots.push({
-        ...snapshot,
-        rows: snapshot.rows.filter((row) => allows(row.allowedDeviceIds)).map((row) =>
-          this.#roomAvailable.get(room) === false ? { ...row, status: 'offline' as const } : row),
-        approvals: snapshot.approvals.filter((approval) => allows(approval.allowedDeviceIds)),
-      })
+      const snapshot = this.#activitySnapshotForDeviceIds(room, deviceIds)
+      if (snapshot !== undefined) snapshots.push(snapshot)
     }
     return snapshots
+  }
+
+  /** Latest authorized snapshot for one Android device in one room. */
+  activitySnapshotForAndroid(room: string, deviceId: string): ActivityHostSnapshot | undefined {
+    return this.#activitySnapshotForDeviceIds(room, new Set([deviceId]))
+  }
+
+  #activitySnapshotForDeviceIds(
+    room: string,
+    deviceIds: ReadonlySet<string>,
+  ): ActivityHostSnapshot | undefined {
+    const snapshot = this.#activitySnapshots.get(room)?.snapshot
+    if (snapshot === undefined) return undefined
+    const allows = (allowedDeviceIds: readonly string[] | undefined): boolean =>
+      allowedDeviceIds === undefined || allowedDeviceIds.some((deviceId) => deviceIds.has(deviceId))
+    return {
+      ...snapshot,
+      rows: snapshot.rows.filter((row) => allows(row.allowedDeviceIds)).map((row) =>
+        this.#roomAvailable.get(room) === false ? { ...row, status: 'offline' as const } : row),
+      approvals: snapshot.approvals.filter((approval) => allows(approval.allowedDeviceIds)),
+    }
   }
 
   activityRevision(): number {
@@ -990,6 +1127,10 @@ export async function deliver(
   const tally = { sent: 0, failed: 0, dropped: 0 }
   /** Devices left behind because their platform has no client. Reported once each. */
   const unrouted = new Map<PushPlatform, number>()
+  const androidV1Authorized = (device: PushDevice): boolean =>
+    request.androidAllowedDeviceIds === undefined ||
+    (request.androidAllowedDeviceIds !== null &&
+      request.androidAllowedDeviceIds.includes(device.deviceId))
 
   /** Deliver the alert to every device the plugin did not exclude. */
   async function deliverAlerts(): Promise<void> {
@@ -1023,6 +1164,7 @@ export async function deliver(
     const seenTokens = new Set<string>()
     for (const device of devices) {
       if (excluded.has(device.deviceId) || device.mutedKinds.includes(request.kind)) continue
+      if (device.platform === 'android' && !androidV1Authorized(device)) continue
       if (seenTokens.has(device.token)) continue
       seenTokens.add(device.token)
       recipients.push(device)
@@ -1042,7 +1184,10 @@ export async function deliver(
               tally.failed += 1
               return
             }
-            const notification: FcmNotification = {
+            const androidV1 = device.androidPushVersion === 1
+              ? androidAlertMessage(request, device)
+              : null
+            const message: FcmMessage = androidV1 ?? {
               deviceToken: device.token,
               title: request.title,
               body: request.body,
@@ -1051,7 +1196,7 @@ export async function deliver(
               sessionId: request.sessionId,
               kind: request.kind,
             }
-            result = await options.fcm.send(notification)
+            result = await options.fcm.send(message)
           } else {
             if (options.apns === null) {
               unrouted.set('ios', (unrouted.get('ios') ?? 0) + 1)
@@ -1228,11 +1373,60 @@ export async function deliver(
     )
   }
 
+  /**
+   * Reconcile Android's versioned card without depending on APNs.
+   *
+   * This is a state fan-out, so neither `exceptDeviceIds` nor `mutedKinds`
+   * suppresses it. The idle event says this host has no rows left, which is
+   * precisely the fact that must clear a stale Live Update.
+   */
+  async function deliverAndroidActivityEnd(): Promise<void> {
+    if (
+      !request.endLiveActivity ||
+      options.fcm === null ||
+      request.hostId === undefined ||
+      request.eventId === undefined ||
+      request.sentAt === undefined ||
+      request.revision === undefined
+    ) return
+    const fcm = options.fcm
+    const hostId = request.hostId
+    const eventId = request.eventId
+    const sentAt = request.sentAt
+    const revision = request.revision
+    const seen = new Set<string>()
+    await Promise.all(
+      devices.map(async (device): Promise<void> => {
+        if (
+          device.platform !== 'android' ||
+          device.androidPushVersion !== 1 ||
+          !androidV1Authorized(device) ||
+          seen.has(device.token)
+        ) return
+        seen.add(device.token)
+        const result = await fcm.send(androidActivityMessage(device, {
+          hostId,
+          eventId: `${eventId}:activity-idle`,
+          sentAt,
+          revision,
+          state: 'idle',
+        }))
+        if (result.delivered) return
+        if (result.unregistered) {
+          options.registry.forgetToken(room, device.token)
+        }
+        options.log(
+          `push: android activity end for ${device.deviceId} in room ${room} failed (${result.status} ${result.reason ?? 'no reason'})`,
+        )
+      }),
+    )
+  }
+
   // Both fan-outs run together. An activity token Apple cannot reach costs one
   // request timeout, exactly like a device token can, and sequencing the ends
   // after the alerts would hand the plugin a slow request for work that was
   // already done -- the timeout the parallel fan-out exists to avoid.
-  await Promise.all([deliverAlerts(), deliverLiveActivityEnds()])
+  await Promise.all([deliverAlerts(), deliverLiveActivityEnds(), deliverAndroidActivityEnd()])
 
   // Once per platform per notification, not once per device: a relay that has
   // no FCM credentials and sixteen Android phones must produce one line an
@@ -1309,6 +1503,8 @@ export interface ActivityRequest {
   readonly snapshotVersion?: number
   readonly revision?: number
   readonly sentAt?: number
+  /** Stable identity for the Android v1 activity event, across retries. */
+  readonly eventId?: string
 }
 
 /** How many rows a card may carry. Mirrors the app's own cap. */
@@ -1340,6 +1536,7 @@ export function readActivity(value: unknown): ActivityRequest | null {
   let hostName: string | undefined
   let snapshotVersion: number | undefined
   let sentAt: number | undefined
+  let eventId: string | undefined
   if (isV2) {
     const rawHostId = record['hostId']
     const rawHostName = record['hostName']
@@ -1352,10 +1549,16 @@ export function readActivity(value: unknown): ActivityRequest | null {
     const rawRevision = record['revision']
     if (rawRevision !== undefined &&
       (!Number.isSafeInteger(rawRevision) || (rawRevision as number) < 0)) return null
+    const rawEventId = record['eventId']
+    if (rawEventId !== undefined &&
+      (typeof rawEventId !== 'string' || rawEventId === '' || rawEventId.length > MAX_ACTIVITY_ID_LENGTH)) {
+      return null
+    }
     hostId = rawHostId
     hostName = activityDisplay(rawHostName, 140)
     snapshotVersion = rawVersion as number
     sentAt = rawSentAt
+    eventId = rawEventId as string | undefined
   }
   const raw = record['rows']
   if (!Array.isArray(raw)) return null
@@ -1416,6 +1619,7 @@ export function readActivity(value: unknown): ActivityRequest | null {
       snapshotVersion,
       sentAt,
       ...(typeof record['revision'] === 'number' ? { revision: record['revision'] } : {}),
+      ...(eventId === undefined ? {} : { eventId }),
     } : {}),
   }
 }
@@ -1512,20 +1716,22 @@ export async function deliverActivity(
   options: {
     readonly registry: PushRegistry
     readonly apns: ApnsClient | null
+    readonly fcm?: FcmClient | null
     readonly log: (message: string) => void
   },
   room: string,
   request: ActivityRequest,
 ): Promise<PushOutcome> {
-  const enabled = options.apns !== null
+  const enabled = options.apns !== null || (options.fcm ?? null) !== null
   const apns = options.apns
+  let snapshotAccepted = false
   if (
     request.hostId !== undefined &&
     request.hostName !== undefined &&
     request.snapshotVersion !== undefined &&
     request.sentAt !== undefined
   ) {
-    options.registry.setActivitySnapshot(
+    snapshotAccepted = options.registry.setActivitySnapshot(
       room,
       {
         hostId: request.hostId,
@@ -1541,12 +1747,73 @@ export async function deliverActivity(
     )
   }
   const devices = options.registry.devices(room)
-  if (apns === null || devices.length === 0) {
+  if (devices.length === 0) {
     return { sent: 0, failed: 0, dropped: 0, enabled }
   }
 
   const excluded = new Set(request.exceptDeviceIds)
   const tally = { sent: 0, failed: 0, dropped: 0 }
+
+  const fcm = options.fcm ?? null
+  if (
+    fcm !== null &&
+    snapshotAccepted &&
+    request.hostId !== undefined &&
+    request.sentAt !== undefined &&
+    request.revision !== undefined &&
+    request.eventId !== undefined
+  ) {
+    const hostId = request.hostId
+    const eventId = request.eventId
+    const sentAt = request.sentAt
+    const revision = request.revision
+    const seenTokens = new Set<string>()
+    await Promise.all(
+      devices.map(async (device): Promise<void> => {
+        if (
+          device.platform !== 'android' ||
+          device.androidPushVersion !== 1 ||
+          excluded.has(device.deviceId) ||
+          seenTokens.has(device.token)
+        ) return
+        seenTokens.add(device.token)
+        const snapshot = options.registry.activitySnapshotForAndroid(room, device.deviceId)
+        if (snapshot === undefined) return
+        const row = snapshot.rows[0]
+        const approval = snapshot.approvals[0]
+        const isActive = row !== undefined || approval !== undefined
+        const result = await fcm.send(androidActivityMessage(device, {
+          hostId,
+          eventId,
+          sentAt,
+          revision,
+          state: isActive ? 'active' : 'idle',
+          ...(row === undefined ? {} : {
+            sessionId: row.sessionId,
+            ...(row.title === '' ? {} : { title: row.title }),
+            startedAt: row.runningSince,
+          }),
+          ...(row !== undefined || approval === undefined ? {} : {
+            sessionId: approval.sessionId,
+          }),
+        }))
+        if (result.delivered) {
+          tally.sent += 1
+          return
+        }
+        if (result.unregistered) {
+          tally.dropped += options.registry.forgetToken(room, device.token)
+          return
+        }
+        tally.failed += 1
+        options.log(
+          `push: android activity for ${device.deviceId} in room ${room} failed (${result.status} ${result.reason ?? 'no reason'})`,
+        )
+      }),
+    )
+  }
+
+  if (apns === null) return { ...tally, enabled }
 
   await Promise.all(
     devices.map(async (device): Promise<void> => {

@@ -74,6 +74,25 @@ export interface FcmNotification {
   readonly kind: string
 }
 
+/** One Android v1 data-only message. */
+export interface FcmAndroidV1Message {
+  readonly deviceToken: string
+  /** Every value is already a string, as FCM requires. */
+  readonly data: Readonly<Record<string, string>>
+  /** Higher priority requests are delivered immediately rather than batched. */
+  readonly urgent: boolean
+  /**
+   * Replacement key for delivery, separate from the event identity in `data`.
+   *
+   * Event ids identify an event through retries. Collapse keys describe which
+   * newer message the transport may replace an older one with.
+   */
+  readonly collapseId: string
+}
+
+/** A legacy notification or an Android v1 data-only message. */
+export type FcmMessage = FcmNotification | FcmAndroidV1Message
+
 /** What Google said. */
 export interface FcmResult {
   readonly delivered: boolean
@@ -203,9 +222,22 @@ export function assertion(key: KeyObject, clientEmail: string, now: number): str
  * @returns the request body.
  */
 export function buildMessage(
-  notification: FcmNotification,
+  notification: FcmMessage,
   channelId?: string,
 ): Record<string, unknown> {
+  if ('data' in notification) {
+    return {
+      message: {
+        token: notification.deviceToken,
+        data: notification.data,
+        android: {
+          priority: notification.urgent ? 'high' : 'normal',
+          ttl: notification.urgent ? '0s' : '3600s',
+          ...(notification.collapseId === '' ? {} : { collapse_key: notification.collapseId }),
+        },
+      },
+    }
+  }
   return {
     message: {
       token: notification.deviceToken,
@@ -323,7 +355,7 @@ export class FcmClient {
    * @param notification - what to send.
    * @returns what Google said.
    */
-  async send(notification: FcmNotification): Promise<FcmResult> {
+  async send(notification: FcmMessage): Promise<FcmResult> {
     const payload = JSON.stringify(buildMessage(notification, this.#config.channelId))
     if (Buffer.byteLength(payload) > MAX_PAYLOAD_BYTES) {
       // Google answers `INVALID_ARGUMENT`, which this file would read as a dead

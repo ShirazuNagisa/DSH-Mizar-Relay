@@ -2072,7 +2072,7 @@ export async function startRelay(
           })
           return
         }
-        const outcome = await deliverActivity({ registry: pushRegistry, apns, log }, room, activity)
+        const outcome = await deliverActivity({ registry: pushRegistry, apns, fcm, log }, room, activity)
         writeJson(response, 200, { ok: true, ...outcome })
         return
       }
@@ -2086,6 +2086,7 @@ export async function startRelay(
           devices: pushRegistry.devices(room).map((device) => ({
             deviceId: device.deviceId,
             platform: device.platform,
+            androidPushVersion: device.androidPushVersion,
             environment: device.environment,
             locale: device.locale,
             // Read-only, and the first thing to check when one kind of

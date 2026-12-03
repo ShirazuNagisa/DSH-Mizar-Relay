@@ -1488,6 +1488,371 @@ describe('notifying a room', () => {
     expect(((await status.json()) as { devices: unknown[] }).devices).toHaveLength(2)
   })
 
+  it('sends v1 Android data-only while a legacy Android registration keeps notification+data', async () => {
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(null, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+    })
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-legacy',
+      token: `${ANDROID_TOKEN}-legacy`,
+      platform: 'android',
+    })
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      hostId: 'host-a',
+      eventId: 'approval-1',
+      requestId: 'request-1',
+      sentAt: 1_700_000_000_000,
+      revision: 7,
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 2, failed: 0 })
+
+    const messages = googleReceived
+      .filter((entry) => entry.path !== '/token')
+      .map((entry) => JSON.parse(entry.body) as {
+        message: {
+          token: string
+          notification?: { title: string; body: string }
+          data: Record<string, string>
+          android: Record<string, unknown>
+        }
+      })
+    const v1 = messages.find((message) => message.message.token === ANDROID_TOKEN)
+    const legacy = messages.find((message) => message.message.token === `${ANDROID_TOKEN}-legacy`)
+    expect(v1?.message.notification).toBeUndefined()
+    expect(v1?.message.data).toEqual({
+      schema: 'android-push-v1',
+      type: 'alert',
+      hostId: 'host-a',
+      deviceId: 'android-v1',
+      eventId: 'approval-1',
+      sentAt: '1700000000000',
+      revision: '7',
+      sessionId: 'session-1',
+      kind: 'approval',
+      title: '需要你的许可',
+      body: 'Bash · demo',
+      requestId: 'request-1',
+    })
+    expect(v1?.message.android).toMatchObject({
+      priority: 'high',
+      ttl: '0s',
+      collapse_key: 'android-alert:approval-session-1',
+    })
+    expect(legacy?.message.notification).toEqual({
+      title: '需要你的许可',
+      body: 'Bash · demo',
+    })
+    expect(legacy?.message.data).toEqual({
+      kind: 'approval',
+      sessionId: 'session-1',
+    })
+
+    const status = await fetch(`${base}/push/v1/status`, {
+      headers: { authorization: `Bearer ${MAC_A}` },
+    })
+    const devices = ((await status.json()) as {
+      devices: Array<{ deviceId: string; androidPushVersion?: number }>
+    }).devices
+    expect(devices.find((device) => device.deviceId === 'android-v1')?.androidPushVersion).toBe(1)
+    expect(devices.find((device) => device.deviceId === 'android-legacy')?.androidPushVersion)
+      .toBeUndefined()
+  })
+
+  it('maps question and turn-end fields to the fixed Android v1 kinds', async () => {
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(null, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+    })
+
+    await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      kind: 'question',
+      hostId: 'host-a',
+      eventId: 'question-1',
+      callId: 'call-1',
+      sentAt: 1_700_000_000_000,
+    })
+    await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      kind: 'turn_end',
+      hostId: 'host-a',
+      eventId: 'turn-1',
+      sentAt: 1_700_000_000_001,
+      revision: 3,
+      reason: 'interrupted',
+    })
+
+    const messages = googleReceived
+      .filter((entry) => entry.path !== '/token')
+      .map((entry) => JSON.parse(entry.body) as {
+        message: { data: Record<string, string> }
+      })
+    expect(messages[0]?.message.data).toMatchObject({
+      type: 'alert',
+      kind: 'question',
+      callId: 'call-1',
+    })
+    expect(messages[1]?.message.data).toMatchObject({
+      type: 'alert',
+      kind: 'turn-complete',
+      reason: 'interrupted',
+      revision: '3',
+    })
+  })
+
+  it('filters Android v1 alerts by audience without changing the iOS APNs path', async () => {
+    const authority = await startFakeApple()
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(authority, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+    })
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'iphone',
+      token: 'deadbeef',
+      environment: 'sandbox',
+    })
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      hostId: 'host-a',
+      eventId: 'question-1',
+      callId: 'call-1',
+      sentAt: 1_700_000_000_000,
+      allowedDeviceIds: ['iphone'],
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0 })
+    expect(googleReceived.filter((entry) => entry.path !== '/token')).toHaveLength(0)
+    expect(received).toHaveLength(1)
+    const apns = JSON.parse(received[0]?.body ?? '{}') as {
+      aps: { alert: { title: string; body: string } }
+    }
+    expect(apns.aps.alert).toEqual({
+      title: '需要你的许可',
+      body: 'Bash · demo',
+    })
+  })
+
+  it('projects authoritative active and idle Android activity over FCM without APNs', async () => {
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(null, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+      mutedKinds: ['turn_end'],
+    })
+
+    const active = await post(base, '/push/v1/activity', MAC_A, {
+      ...v2Snapshot('host-a', 'start', [
+        {
+          sessionId: 'visible',
+          title: 'Visible work',
+          runningSince: 1_700_000_000_000,
+          allowedDeviceIds: ['android-v1'],
+        },
+        {
+          sessionId: 'private',
+          title: 'Not authorized',
+          runningSince: 1_700_000_000_001,
+          allowedDeviceIds: ['another-phone'],
+        },
+      ], 1),
+      eventId: 'activity-1',
+    })
+    expect(active.json).toMatchObject({ ok: true, sent: 1, failed: 0, enabled: true })
+    let sends = googleReceived.filter((entry) => entry.path !== '/token')
+    expect(sends).toHaveLength(1)
+    let message = JSON.parse(sends[0]?.body ?? '{}') as {
+      message: { notification?: unknown; data: Record<string, string> }
+    }
+    expect(message.message.notification).toBeUndefined()
+    expect(message.message.data).toMatchObject({
+      schema: 'android-push-v1',
+      type: 'activity',
+      hostId: 'host-a',
+      deviceId: 'android-v1',
+      eventId: 'activity-1',
+      revision: '1',
+      state: 'active',
+      sessionId: 'visible',
+      title: 'Visible work',
+      startedAt: '1700000000000',
+    })
+    expect(JSON.stringify(message)).not.toContain('Not authorized')
+
+    googleReceived = []
+    const idle = await post(base, '/push/v1/activity', MAC_A, {
+      ...v2Snapshot('host-a', 'update', [], 2),
+      // An approval for another device is still a row on the host, but it is
+      // not an active projection for this Android recipient.
+      approvals: [{
+        requestId: 'private-approval',
+        sessionId: 'private',
+        tool: 'Shell',
+        detail: 'not authorized',
+        allowedDeviceIds: ['another-phone'],
+      }],
+      eventId: 'activity-2',
+    })
+    expect(idle.json).toMatchObject({ ok: true, sent: 1, failed: 0, enabled: true })
+    sends = googleReceived.filter((entry) => entry.path !== '/token')
+    expect(sends).toHaveLength(1)
+    message = JSON.parse(sends[0]?.body ?? '{}') as {
+      message: { notification?: unknown; data: Record<string, string> }
+    }
+    expect(message.message.notification).toBeUndefined()
+    expect(message.message.data).toEqual({
+      schema: 'android-push-v1',
+      type: 'activity',
+      hostId: 'host-a',
+      deviceId: 'android-v1',
+      eventId: 'activity-2',
+      sentAt: expect.any(String),
+      revision: '2',
+      state: 'idle',
+    })
+    expect(JSON.stringify(message)).not.toContain('private-approval')
+  })
+
+  it('accepts revision wrap after a newer sentAt and orders equal milliseconds by revision', async () => {
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(null, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+    })
+    const snapshot = (
+      sentAt: number,
+      revision: number,
+      eventId: string,
+      title: string,
+    ): Record<string, unknown> => ({
+      phase: 'update',
+      hostId: 'host-a',
+      hostName: 'Host A',
+      snapshotVersion: 2,
+      sentAt,
+      revision,
+      eventId,
+      rows: [{
+        sessionId: `session-${eventId}`,
+        title,
+        runningSince: 1_700_000_000_000,
+        allowedDeviceIds: ['android-v1'],
+      }],
+      approvals: [],
+    })
+
+    expect((await post(base, '/push/v1/activity', MAC_A, snapshot(
+      1_700_000_000_000,
+      100,
+      'before-restart',
+      'Before restart',
+    ))).json).toMatchObject({ sent: 1 })
+
+    // A host process restart resets its in-memory counter. The newer millisecond
+    // remains authoritative, so revision 0 must not be mistaken for an old event.
+    expect((await post(base, '/push/v1/activity', MAC_A, snapshot(
+      1_700_000_000_001,
+      0,
+      'after-restart',
+      'After restart',
+    ))).json).toMatchObject({ sent: 1 })
+
+    // The same generation is a duplicate and emits nothing.
+    expect((await post(base, '/push/v1/activity', MAC_A, snapshot(
+      1_700_000_000_001,
+      0,
+      'after-restart-retry',
+      'Duplicate retry',
+    ))).json).toMatchObject({ sent: 0, failed: 0, dropped: 0 })
+
+    // A true late event from before the restart cannot roll the projection back.
+    expect((await post(base, '/push/v1/activity', MAC_A, snapshot(
+      1_700_000_000_000,
+      101,
+      'late-before-restart',
+      'Late older event',
+    ))).json).toMatchObject({ sent: 0, failed: 0, dropped: 0 })
+
+    // Within one millisecond, the higher revision wins.
+    expect((await post(base, '/push/v1/activity', MAC_A, snapshot(
+      1_700_000_000_001,
+      1,
+      'same-millisecond-newer',
+      'Same millisecond newer',
+    ))).json).toMatchObject({ sent: 1 })
+
+    const sends = googleReceived
+      .filter((entry) => entry.path !== '/token')
+      .map((entry) => JSON.parse(entry.body) as { message: { data: Record<string, string> } })
+    expect(sends.map((send) => send.message.data['eventId'])).toEqual([
+      'before-restart',
+      'after-restart',
+      'same-millisecond-newer',
+    ])
+    expect(sends.map((send) => send.message.data['revision'])).toEqual(['100', '0', '1'])
+  })
+
+  it('ends the Android activity from notify even when the turn alert is muted', async () => {
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(null, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+      mutedKinds: ['turn_end'],
+    })
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      kind: 'turn_end',
+      hostId: 'host-a',
+      eventId: 'turn-1',
+      sentAt: 1_700_000_000_000,
+      revision: 9,
+      endLiveActivity: true,
+      snapshotVersion: 2,
+      allowedDeviceIds: ['android-v1'],
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 0, failed: 0, dropped: 0 })
+    const sends = googleReceived.filter((entry) => entry.path !== '/token')
+    expect(sends).toHaveLength(1)
+    const message = JSON.parse(sends[0]?.body ?? '{}') as {
+      message: { notification?: unknown; data: Record<string, string> }
+    }
+    expect(message.message.notification).toBeUndefined()
+    expect(message.message.data).toMatchObject({
+      schema: 'android-push-v1',
+      type: 'activity',
+      hostId: 'host-a',
+      deviceId: 'android-v1',
+      eventId: 'turn-1:activity-idle',
+      sentAt: '1700000000000',
+      revision: '9',
+      state: 'idle',
+    })
+  })
+
   it('reports both flags on the health endpoint', async () => {
     const authority = await startFakeApple()
     const base = await boot(authority)

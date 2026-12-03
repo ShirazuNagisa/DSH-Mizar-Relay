@@ -267,6 +267,46 @@ describe('message bodies', () => {
     // No collapse key, no channel: an empty string is not a value FCM wants.
     expect(body.message.android).toEqual({ priority: 'normal', ttl: '3600s' })
   })
+
+  it('builds Android v1 as data-only with no notification or channel', () => {
+    const body = buildMessage({
+      deviceToken: notification.deviceToken,
+      data: {
+        schema: 'android-push-v1',
+        type: 'alert',
+        hostId: 'host-a',
+        deviceId: 'phone-a',
+        eventId: 'interaction-1',
+        sentAt: '1700000000000',
+        kind: 'approval',
+        title: 'Approval needed',
+        body: 'Bash',
+      },
+      urgent: true,
+      collapseId: 'android-alert:interaction-1',
+    }, 'mizar-alerts') as {
+      message: {
+        token: string
+        notification?: unknown
+        data: Record<string, string>
+        android: Record<string, unknown>
+      }
+    }
+
+    expect(body.message.notification).toBeUndefined()
+    expect(body.message.data).toMatchObject({
+      schema: 'android-push-v1',
+      type: 'alert',
+      eventId: 'interaction-1',
+    })
+    expect(body.message.android).toEqual({
+      priority: 'high',
+      ttl: '0s',
+      collapse_key: 'android-alert:interaction-1',
+    })
+    expect(body.message.android['collapse_key']).not.toBe(body.message.data['eventId'])
+    expect(Object.values(body.message.data).every((value) => typeof value === 'string')).toBe(true)
+  })
 })
 
 describe('delivery', () => {

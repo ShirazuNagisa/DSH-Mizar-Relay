@@ -39,6 +39,8 @@ export interface DeviceRecord {
   readonly name: string
   readonly model: string
   readonly platform: string
+  /** Optional role reported by newer clients; absent on historical records. */
+  deviceKind?: string
   readonly appVersion: string
   loginAt: number
   lastSeenAt: number
@@ -119,6 +121,13 @@ export interface UserRecord {
   surveyCompletions?: Record<string, number>
   /** The device roster; rewritten by `#normalizeDevices` on load and sign-in. */
   devices: DeviceRecord[]
+  /**
+   * Desktop identities explicitly removed by the account owner.
+   *
+   * A missing directory row is not a removal signal. This durable tombstone is
+   * cleared when the same installation id registers again.
+   */
+  removedDesktopIds?: string[]
   entitlements: Entitlements
 }
 
@@ -182,9 +191,13 @@ export interface PublicDevice {
   readonly name: string
   readonly model: string
   readonly platform: string
+  /** Optional role reported by newer clients; absent on historical records. */
+  readonly deviceKind?: string
   loginAt: number
   readonly lastSeenAt: number
   readonly current: boolean
+  /** When this device's login was revoked, or `null` while it remains valid. */
+  readonly revokedAt: number | null
 }
 
 /**
@@ -230,6 +243,8 @@ export interface PublicUser {
   readonly createdAt: number
   readonly lastSeenAt: number
   readonly devices: readonly PublicDevice[]
+  /** Explicit account removals, separate from absence and revocation. */
+  readonly removedDesktopIds: readonly string[]
 }
 
 /** A notice returned beside a successful login. */
@@ -287,6 +302,8 @@ export interface DeviceInput {
   readonly name: string
   readonly model: string
   readonly platform: string
+  /** Optional role reported by newer clients. */
+  readonly deviceKind?: string
   readonly appVersion: string
 }
 

@@ -202,23 +202,36 @@ describe('registration and login', () => {
     })
 
     // Presence arrives asynchronously, after the account session is checked.
-    const desktops = async (): Promise<Record<string, unknown>[]> => {
+    const desktops = async (): Promise<{
+      complete: boolean
+      desktops: Record<string, unknown>[]
+    }> => {
       const response = await fetch(`${base}/account/v1/desktops`, {
         headers: { authorization: `Bearer ${token}` },
       })
       expect(response.status).toBe(200)
-      return ((await response.json()) as { desktops: Record<string, unknown>[] }).desktops
+      const body = (await response.json()) as {
+        complete?: boolean
+        desktops?: Record<string, unknown>[]
+      }
+      return { complete: body.complete === true, desktops: body.desktops ?? [] }
     }
     let listed: Record<string, unknown>[] = []
+    let complete = false
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      listed = await desktops()
+      const answer = await desktops()
+      complete = answer.complete
+      listed = answer.desktops
       if (listed.some((entry) => entry['online'] === true)) break
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
+    expect(complete).toBe(true)
     expect(listed).toHaveLength(1)
     expect(listed[0]?.['deviceId']).toBe('device-0002')
+    expect(listed[0]?.['deviceKind']).toBe('desktop')
     expect(listed[0]?.['online']).toBe(true)
     expect(listed[0]?.['room']).toBe(room)
+    expect(listed[0]?.['revokedAt']).toBeNull()
 
     const connect = await json(base, '/account/v1/connect', { deviceId: 'device-0002' }, token)
     expect(connect.status).toBe(200)
@@ -250,6 +263,202 @@ describe('registration and login', () => {
     const stranger = await json(base, '/account/v1/connect', { deviceId: 'device-9' }, token)
     expect(stranger.status).toBe(404)
 
+    socket.close()
+  })
+
+  it('keeps a signed-out desktop in the directory and reports its revocation', async () => {
+    const base = await boot()
+    const { token } = await register(base)
+    const desktop = await json(base, '/account/v1/login', {
+      identifier: 'shirazu',
+      password: 'correct horse battery',
+      device: {
+        id: 'device-0002',
+        name: 'Windows PC',
+        model: 'Custom',
+        platform: 'windows',
+        deviceKind: 'desktop',
+        appVersion: '0.1.0',
+      },
+    })
+    expect(desktop.status).toBe(200)
+    const desktopToken = String(desktop.body['token'])
+    expect((await json(base, '/account/v1/logout', {}, desktopToken)).status).toBe(200)
+
+    const response = await fetch(`${base}/account/v1/desktops`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      complete?: boolean
+      desktops?: Record<string, unknown>[]
+    }
+    expect(body.complete).toBe(true)
+    expect(body.desktops).toEqual([
+      {
+        deviceId: 'device-0002',
+        deviceKind: 'desktop',
+        name: 'Windows PC',
+        model: 'Custom',
+        platform: 'windows',
+        online: false,
+        room: null,
+        revokedAt: NOW,
+      },
+    ])
+  })
+
+  it('publishes an explicit desktop removal marker until that install registers again', async () => {
+    const base = await boot()
+    const { token } = await register(base)
+    const desktopDevice = {
+      id: 'device-0002',
+      name: 'Office Mac',
+      model: 'Mac14,2',
+      platform: 'macos',
+      appVersion: '0.1.0',
+    }
+    const desktop = await json(base, '/account/v1/login', {
+      identifier: 'shirazu',
+      password: 'correct horse battery',
+      device: desktopDevice,
+    })
+    expect(desktop.status).toBe(200)
+
+    const removed = await fetch(`${base}/account/v1/devices/${desktopDevice.id}`, {
+      method: 'DELETE',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-mizar-client-id': 'device-0001',
+      },
+    })
+    expect(removed.status).toBe(200)
+
+    const afterRemoval = await fetch(`${base}/account/v1/desktops`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(afterRemoval.status).toBe(200)
+    expect(await afterRemoval.json()).toEqual({
+      complete: true,
+      removedDesktopIds: [desktopDevice.id],
+      desktops: [],
+    })
+
+    const registeredAgain = await json(base, '/account/v1/login', {
+      identifier: 'shirazu',
+      password: 'correct horse battery',
+      device: desktopDevice,
+    })
+    expect(registeredAgain.status).toBe(200)
+    const afterRegistration = await fetch(`${base}/account/v1/desktops`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    expect(afterRegistration.status).toBe(200)
+    expect(await afterRegistration.json()).toEqual({
+      complete: true,
+      removedDesktopIds: [],
+      desktops: [
+        {
+          deviceId: desktopDevice.id,
+          deviceKind: 'desktop',
+          name: desktopDevice.name,
+          model: desktopDevice.model,
+          platform: desktopDevice.platform,
+          online: false,
+          room: null,
+          revokedAt: null,
+        },
+      ],
+    })
+  })
+
+  it('brokers the dedicated bootstrap-read opcode on the origin account route', async () => {
+    const base = await boot()
+    const { token } = await register(base)
+    const mac = await json(base, '/account/v1/login', {
+      identifier: 'shirazu',
+      password: 'correct horse battery',
+      device: {
+        id: 'device-0002',
+        name: 'Mac mini',
+        model: 'Mac',
+        platform: 'macos',
+        appVersion: '0.1.0',
+      },
+    })
+    expect(mac.status).toBe(200)
+    const macToken = String(mac.body['token'])
+    const reads: Record<string, unknown>[] = []
+    const normal: Record<string, unknown>[] = []
+    const socket = new WebSocket(`${base.replace('http', 'ws')}/tunnel`, {
+      headers: {
+        authorization: 'Bearer account-test-token',
+        'x-mizar-session': macToken,
+        'x-mizar-client-id': 'device-0002',
+        'x-mizar-tunnel-features': 'bootstrap-read.v1',
+      },
+    })
+    await new Promise<void>((resolve, reject) => {
+      socket.once('message', () => resolve())
+      socket.once('error', reject)
+    })
+    socket.on('message', (data: Buffer) => {
+      const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>
+      if (typeof frame['id'] !== 'string') return
+      if (frame['t'] === 'provision-read') {
+        reads.push(frame)
+        socket.send(JSON.stringify({
+          t: 'provision-result',
+          id: frame['id'],
+          token: 'mz_bootstrap_read',
+        }))
+      }
+      if (frame['t'] === 'provision') {
+        normal.push(frame)
+        socket.send(JSON.stringify({
+          t: 'provision-result',
+          id: frame['id'],
+          token: 'must_not_be_used',
+        }))
+      }
+    })
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const listed = await fetch(`${base}/account/v1/desktops`, {
+        headers: { authorization: `Bearer ${token}` },
+      })
+      const body = (await listed.json()) as { desktops?: Record<string, unknown>[] }
+      if (body.desktops?.[0]?.['online'] === true) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    const connected = await json(
+      base,
+      '/account/v1/bootstrap-read',
+      { deviceId: 'device-0002', engine: 'dsh' },
+      token,
+    )
+    expect(connected.status).toBe(200)
+    expect(connected.body['token']).toBe('mz_bootstrap_read')
+    expect(connected.body['mode']).toBe('bootstrap-read')
+    expect(connected.body['expiresInMs']).toBe(120_000)
+    expect(reads).toHaveLength(1)
+    expect(reads[0]).toMatchObject({
+      t: 'provision-read',
+      engine: 'dsh',
+      ttlMs: 120_000,
+    })
+    expect(normal).toEqual([])
+
+    const invalid = await json(
+      base,
+      '/account/v1/bootstrap-read',
+      { deviceId: 'device-0002', engine: 'not-an-engine' },
+      token,
+    )
+    expect(invalid.status).toBe(400)
+    expect(invalid.body['error']).toBe('INVALID_INPUT')
+    expect(reads).toHaveLength(1)
+    expect(normal).toEqual([])
     socket.close()
   })
 

@@ -191,14 +191,17 @@ export function publicUser(
     githubLogin: user.githubLogin,
     createdAt: user.createdAt,
     lastSeenAt: user.lastSeenAt,
+    removedDesktopIds: user.removedDesktopIds ?? [],
     devices: user.devices.map((device) => ({
       id: device.id,
       name: device.name,
       model: device.model,
       platform: device.platform,
+      ...(device.deviceKind === undefined ? {} : { deviceKind: device.deviceKind }),
       loginAt: device.loginAt,
       lastSeenAt: device.lastSeenAt,
       current: currentDeviceId !== null && device.id === currentDeviceId,
+      revokedAt: device.revokedAt,
     })),
   }
 }

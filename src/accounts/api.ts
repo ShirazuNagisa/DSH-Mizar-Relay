@@ -17,18 +17,23 @@ import type { AccountStore } from './store.js'
 import { hashToken, validateDevice, validateEmail, validatePassword, validateUsername } from './store.js'
 import { callerDeviceId } from './identity.js'
 import { AccountError, type DeviceInput, type GitHubIdentity, type RemovedDevice } from './types.js'
+import { desktopDirectory } from './desktop-directory.js'
 import type { SurveyClient } from '../surveys/client.js'
 import type { VerificationCodes } from './verification.js'
 import { RateWindow } from './rate.js'
 import { issueLanCertificate, LanCertificateError, type LanCA } from './lan.js'
 import { GitHubOAuth, escape, githubBoundPage, githubDonePage, githubErrorPage } from './github.js'
 import { readBody, writeJson, writeHtml, redirect, parseJsonObject, stringField } from '../http.js'
+import { isBootstrapReadEngine } from '../tunnel.js'
 
 /** The largest account request body. */
 const MAX_BODY_BYTES = 64 * 1024
 
 /** The largest App Store notification body. Apple's envelopes are small. */
 const MAX_NOTIFICATION_BYTES = 256 * 1024
+
+/** Read-only bootstrap tokens expire quickly and use a separate token slot. */
+const BOOTSTRAP_READ_TTL_MS = 2 * 60_000
 
 /** How long a pending GitHub round-trip survives the browser. */
 const GITHUB_PENDING_TTL_MS = 10 * 60_000
@@ -96,6 +101,19 @@ export interface AccountApiOptions {
         readonly engine?: string
         readonly peer?: boolean
       },
+    ) => Promise<{ readonly room: string; readonly token: string } | null>
+    /** Whether a connected desktop implements the dedicated read-only opcode. */
+    readonly supportsBootstrapRead?: (userId: string, hostDeviceId: string) => boolean
+    /** Mint a short-lived bootstrap token without invoking normal provisioning. */
+    readonly provisionBootstrapRead?: (
+      userId: string,
+      hostDeviceId: string,
+      phone: {
+        readonly id: string
+        readonly name: string
+        readonly engine: string
+      },
+      ttlMs: number,
     ) => Promise<{ readonly room: string; readonly token: string } | null>
     /**
      * Tell the relay a device left the roster.
@@ -283,6 +301,9 @@ export class AccountApi {
           break
         case 'POST /connect':
           await this.#connect(context)
+          break
+        case 'POST /bootstrap-read':
+          await this.#bootstrapRead(context)
           break
         case 'POST /lan/certificate':
           await this.#lanCertificate(context)
@@ -659,17 +680,11 @@ export class AccountApi {
     const token = bearer(context.request)
     const user = await this.#store.me(token, deviceIdOf(context.request))
     const online = this.#hosts?.onlineRooms(user.id) ?? new Map<string, string>()
-    const desktops = user.devices
-      .filter((device) => device.platform !== 'ios')
-      .map((device) => ({
-        deviceId: device.id,
-        name: device.name,
-        model: device.model,
-        platform: device.platform,
-        online: online.has(device.id),
-        room: online.get(device.id) ?? null,
-      }))
-    writeJson(context.response, 200, { desktops })
+    writeJson(
+      context.response,
+      200,
+      desktopDirectory(user.devices, online, user.removedDesktopIds),
+    )
   }
 
   /**
@@ -746,6 +761,57 @@ export class AccountApi {
       throw new AccountError('DESKTOP_OFFLINE', 'that computer is not connected', 409)
     }
     writeJson(context.response, 200, { room: issued.room, token: issued.token })
+  }
+
+  /** Mint one short-lived read-only token through the distinct route. */
+  async #bootstrapRead(context: RequestContext): Promise<void> {
+    const body = await this.#json(context)
+    if (body === null) return
+    const deviceId = requireString(body, 'deviceId')
+    const engine = requireString(body, 'engine')
+    if (!isBootstrapReadEngine(engine)) {
+      throw new AccountError('INVALID_INPUT', 'bootstrap-read engine is not recognized', 400)
+    }
+    const user = await this.#store.me(bearer(context.request), deviceIdOf(context.request))
+    if (!this.#connectWindow.check(user.id)) {
+      this.#tooMany(context, 'too many connection attempts')
+      return
+    }
+    const desktop = user.devices.find((device) => device.id === deviceId)
+    if (desktop === undefined || desktop.platform === 'ios') {
+      throw new AccountError('NO_SUCH_DESKTOP', 'that computer is not on this account', 404)
+    }
+    const online = this.#hosts?.onlineRooms(user.id).has(deviceId) === true
+    if (!online) {
+      throw new AccountError('DESKTOP_OFFLINE', 'that computer is not connected', 409)
+    }
+    if (
+      this.#hosts?.supportsBootstrapRead?.(user.id, deviceId) !== true
+      || this.#hosts.provisionBootstrapRead === undefined
+    ) {
+      throw new AccountError(
+        'DESKTOP_NEEDS_UPDATE',
+        'this computer does not support read-only bootstrap provisioning',
+        426,
+      )
+    }
+    const phoneId = callerDeviceId(deviceIdOf(context.request), user) ?? 'phone'
+    const phone = user.devices.find((device) => device.id === phoneId)
+    const issued = await this.#hosts.provisionBootstrapRead(
+      user.id,
+      deviceId,
+      { id: phoneId, name: phone?.name ?? 'Phone', engine },
+      BOOTSTRAP_READ_TTL_MS,
+    )
+    if (issued === null || issued === undefined) {
+      throw new AccountError('PROVISION_FAILED', 'the computer did not answer', 503)
+    }
+    writeJson(context.response, 200, {
+      room: issued.room,
+      token: issued.token,
+      mode: 'bootstrap-read',
+      expiresInMs: BOOTSTRAP_READ_TTL_MS,
+    })
   }
 
   /**
@@ -1244,6 +1310,7 @@ function deviceOf(body: Record<string, unknown>): DeviceInput {
     name: typeof record['name'] === 'string' ? record['name'] : 'iPhone',
     model: typeof record['model'] === 'string' ? record['model'] : 'unknown',
     platform: typeof record['platform'] === 'string' ? record['platform'] : 'ios',
+    ...(typeof record['deviceKind'] === 'string' ? { deviceKind: record['deviceKind'] } : {}),
     appVersion: typeof record['appVersion'] === 'string' ? record['appVersion'] : 'unknown',
   })
 }

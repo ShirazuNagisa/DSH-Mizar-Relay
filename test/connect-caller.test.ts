@@ -29,9 +29,13 @@ const SESSIONS: Record<string, string> = {
 }
 
 const DEVICES = [
+  { id: 'mac-1', name: 'Mac mini', model: 'Mac', platform: 'macos', revokedAt: null },
+  { id: 'mac-offline', name: 'Windows PC', model: 'PC', platform: 'windows', revokedAt: null },
+  { id: 'embedded-1', name: 'Embedded', model: 'Board', platform: 'custom', deviceKind: 'desktop', revokedAt: null },
   { id: 'phone-1', name: 'iPhone', model: 'iPhone17,1', platform: 'ios' },
   { id: 'phone-2', name: 'iPad', model: 'iPad16,4', platform: 'ios' },
-  { id: 'mac-1', name: 'Mac mini', model: 'Mac', platform: 'macos' },
+  { id: 'android-1', name: 'Pixel', model: 'Pixel 9', platform: 'android' },
+  { id: 'unknown-1', name: 'Mystery', model: 'Unknown', platform: 'custom' },
 ] as const
 
 beforeEach(async () => {
@@ -130,24 +134,33 @@ async function bootUpstream(): Promise<string> {
 }
 
 /** Open the desktop tunnel and answer every provision frame. */
-async function openTunnel(base: string): Promise<{ socket: WebSocket; provisioned: string[] }> {
+async function openTunnel(
+  base: string,
+  tunnelFeatures = '',
+): Promise<{
+  socket: WebSocket
+  provisioned: string[]
+  provisionReads: Record<string, unknown>[]
+}> {
   const socket = new WebSocket(`${base.replace('http', 'ws')}/tunnel`, {
     headers: {
       authorization: 'Bearer account-test-token',
       'x-mizar-session': 'session-mac-1',
       'x-mizar-client-id': 'mac-1',
+      ...(tunnelFeatures === '' ? {} : { 'x-mizar-tunnel-features': tunnelFeatures }),
     },
   })
   const provisioned: string[] = []
+  const provisionReads: Record<string, unknown>[] = []
   socket.on('message', (data: Buffer) => {
-    const frame = JSON.parse(data.toString('utf8')) as {
-      t?: string
-      id?: string
-      phoneDeviceId?: string
-    }
+    const frame = JSON.parse(data.toString('utf8')) as Record<string, unknown>
     if (frame.t === 'provision' && typeof frame.id === 'string') {
       if (typeof frame.phoneDeviceId === 'string') provisioned.push(frame.phoneDeviceId)
       socket.send(JSON.stringify({ t: 'provision-result', id: frame.id, token: 'mz_local' }))
+    }
+    if (frame.t === 'provision-read' && typeof frame.id === 'string') {
+      provisionReads.push(frame)
+      socket.send(JSON.stringify({ t: 'provision-result', id: frame.id, token: 'mz_readonly' }))
     }
   })
   await new Promise<void>((resolve, reject) => {
@@ -163,7 +176,7 @@ async function openTunnel(base: string): Promise<{ socket: WebSocket; provisione
     if (body.desktops?.[0]?.['online'] === true) break
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
-  return { socket, provisioned }
+  return { socket, provisioned, provisionReads }
 }
 
 async function connect(
@@ -183,6 +196,35 @@ async function connect(
 }
 
 describe('the second relay\'s local /connect', () => {
+  it('serves the complete desktop directory and leaves mobile and unknown devices out', async () => {
+    const upstreamURL = await bootUpstream()
+    relay = await startRelay(config(upstreamURL), () => undefined, {})
+    const base = `http://127.0.0.1:${relay.port}`
+    const { socket } = await openTunnel(base)
+
+    const response = await fetch(`${base}/account/v1/desktops`, {
+      headers: { authorization: 'Bearer session-phone-1' },
+    })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      complete?: boolean
+      desktops?: Record<string, unknown>[]
+    }
+    expect(body.complete).toBe(true)
+    expect(body.desktops?.map((desktop) => desktop['deviceId'])).toEqual([
+      'mac-1',
+      'mac-offline',
+      'embedded-1',
+    ])
+    expect(body.desktops?.[0]).toMatchObject({
+      deviceKind: 'desktop',
+      online: true,
+      revokedAt: null,
+    })
+    expect(body.desktops?.[1]).toMatchObject({ online: false, room: null })
+    socket.close()
+  })
+
   it('names the token slot after the session device, not one shared "phone"', async () => {
     const upstreamURL = await bootUpstream()
     relay = await startRelay(config(upstreamURL), () => undefined, {})
@@ -207,5 +249,57 @@ describe('the second relay\'s local /connect', () => {
 
     expect(provisioned).toEqual(['phone-1', 'phone-2', 'phone-1'])
     socket.close()
+  })
+
+  it('distinguishes an old desktop and mints only a dedicated read-only token when supported', async () => {
+    const upstreamURL = await bootUpstream()
+    relay = await startRelay(config(upstreamURL), () => undefined, {})
+    const base = `http://127.0.0.1:${relay.port}`
+
+    const old = await openTunnel(base)
+    const unsupported = await fetch(`${base}/account/v1/bootstrap-read`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer session-phone-1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        deviceId: 'mac-1',
+        engine: 'dsh',
+      }),
+    })
+    expect(unsupported.status).toBe(426)
+    expect(((await unsupported.json()) as Record<string, unknown>)['error'])
+      .toBe('DESKTOP_NEEDS_UPDATE')
+    expect(old.provisioned).toEqual([])
+    expect(old.provisionReads).toEqual([])
+    old.socket.close()
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const current = await openTunnel(base, 'bootstrap-read.v1')
+    const supported = await fetch(`${base}/account/v1/bootstrap-read`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer session-phone-1',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        deviceId: 'mac-1',
+        engine: 'dsh',
+      }),
+    })
+    expect(supported.status).toBe(200)
+    const supportedBody = (await supported.json()) as Record<string, unknown>
+    expect(supportedBody['token']).toBe('mz_readonly')
+    expect(supportedBody['mode']).toBe('bootstrap-read')
+    expect(supportedBody['expiresInMs']).toBe(120_000)
+    expect(current.provisioned).toEqual([])
+    expect(current.provisionReads).toHaveLength(1)
+    expect(current.provisionReads[0]).toMatchObject({
+      t: 'provision-read',
+      engine: 'dsh',
+      ttlMs: 120_000,
+    })
+    current.socket.close()
   })
 })

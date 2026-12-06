@@ -177,6 +177,28 @@ export class TunnelTimeoutError extends Error {
   }
 }
 
+/** The desktop does not implement read-only bootstrap provisioning. */
+export class BootstrapReadUnsupportedError extends Error {
+  constructor() {
+    super('this computer does not support read-only bootstrap provisioning')
+    this.name = 'BootstrapReadUnsupportedError'
+  }
+}
+
+/** The tunnel feature a desktop must advertise before `provision-read` is sent. */
+export const BOOTSTRAP_READ_FEATURE = 'bootstrap-read.v1'
+
+/** The host-only discovery scope used before selecting an installed engine. */
+export const BOOTSTRAP_DISCOVERY_ENGINE = 'discovery'
+
+/** Engines the bootstrap-read route may request. */
+export function isBootstrapReadEngine(engine: string): boolean {
+  return engine === BOOTSTRAP_DISCOVERY_ENGINE
+    || engine === 'dsh'
+    || engine === 'claude'
+    || engine === 'codex'
+}
+
 /** The transport a room speaks to its computer over. */
 export interface TunnelSocket {
   send(text: string): void
@@ -257,6 +279,7 @@ export class Tunnel {
    * rollout.
    */
   readonly #binary: boolean
+  readonly #bootstrapRead: boolean
   readonly #pendingRequests = new Map<string, PendingRequest>()
   readonly #pendingStreams = new Map<string, PendingStream>()
   readonly #pendingProvisions = new Map<string, PendingProvision>()
@@ -270,17 +293,20 @@ export class Tunnel {
    * @param maxBufferedBytes - drop rather than queue past this, so one slow computer
    *   cannot grow the relay's memory without bound.
    * @param binary - whether the host advertised binary `ws-msg` frames.
+   * @param bootstrapRead - whether the host advertises read-only bootstrap provisioning.
    */
   constructor(
     socket: TunnelSocket,
     requestTimeoutMs: number,
     maxBufferedBytes = 8 * 1024 * 1024,
     binary = false,
+    bootstrapRead = false,
   ) {
     this.#socket = socket
     this.#requestTimeoutMs = requestTimeoutMs
     this.#maxBufferedBytes = maxBufferedBytes
     this.#binary = binary && typeof socket.sendBytes === 'function'
+    this.#bootstrapRead = bootstrapRead
 
     socket.on('message', (data: Buffer) => this.#receive(data))
     socket.on('close', () => this.#failEverything('the tunnel closed'))
@@ -295,6 +321,11 @@ export class Tunnel {
   /** Whether this tunnel can still carry traffic. */
   get alive(): boolean {
     return !this.#closed
+  }
+
+  /** Whether this desktop advertises the dedicated read-only provisioning opcode. */
+  get supportsBootstrapRead(): boolean {
+    return this.#bootstrapRead
   }
 
   /** How many phone requests are waiting on the computer right now. */
@@ -343,6 +374,50 @@ export class Tunnel {
           phoneName,
           ...(engine === undefined || engine === '' ? {} : { engine }),
           ...(peer ? { peer: true } : {}),
+        })
+      ) {
+        clearTimeout(timer)
+        this.#pendingProvisions.delete(id)
+        reject(new TunnelGoneError('the tunnel is congested'))
+      }
+    })
+  }
+
+  /**
+   * Ask a capable desktop for one short-lived read-only bootstrap token.
+   *
+   * This uses a different opcode. A desktop that did not advertise the feature
+   * is rejected before any frame is written, so an old build can never reach its
+   * normal writable-token path.
+   */
+  async provisionBootstrapRead(
+    accountId: string,
+    phoneDeviceId: string,
+    phoneName: string,
+    engine: string,
+    ttlMs: number,
+  ): Promise<string> {
+    if (!this.#bootstrapRead) throw new BootstrapReadUnsupportedError()
+    if (this.#closed) throw new TunnelGoneError()
+
+    const id = this.#allocate()
+    return await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pendingProvisions.delete(id)
+        reject(new TunnelTimeoutError())
+      }, this.#requestTimeoutMs)
+      timer.unref?.()
+      this.#pendingProvisions.set(id, { resolve, reject, timer })
+
+      if (
+        !this.#write({
+          t: 'provision-read',
+          id,
+          accountId,
+          phoneDeviceId,
+          phoneName,
+          engine,
+          ttlMs,
         })
       ) {
         clearTimeout(timer)

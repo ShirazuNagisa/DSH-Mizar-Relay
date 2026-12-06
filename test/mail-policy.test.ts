@@ -193,7 +193,7 @@ describe('device roster', () => {
     expect(again.user.id).toBe(first.userId)
     expect(again.user.devices).toHaveLength(1)
     expect(again.user.devices[0]?.id).toBe('test-device-02')
-    expect(again.user.devices[0]?.revokedAt).toBeUndefined()
+    expect(again.user.devices[0]?.revokedAt).toBeNull()
   })
 
   it('keeps two live devices that happen to share a name apart', async () => {

@@ -18,6 +18,7 @@ import { AppStoreVerifier, type TransactionPolicy, type VerifiedTransaction } fr
 import { burnPasswordCheck, hashPassword, verifyPassword, DEFAULT_SCRYPT, type ScryptParams } from './passwords.js'
 import { backupFile, ensurePrivateDir, MutationQueue, readJsonFile, writeJsonAtomic } from './state.js'
 import { AccountError } from './types.js'
+import { isDesktopDevice } from './desktop-directory.js'
 import type {
   AccountNotice,
   AccountsFile,
@@ -1071,6 +1072,11 @@ export class AccountStore {
       if (user === undefined || device === undefined) {
         throw new AccountError('NO_SUCH_DEVICE', 'that device is not on this account', 404)
       }
+      if (isDesktopDevice(device)) {
+        const removed = user.removedDesktopIds ?? []
+        if (!removed.includes(device.id)) removed.push(device.id)
+        user.removedDesktopIds = removed
+      }
       user.devices.splice(index, 1)
       let revoked = false
       for (const session of this.#sessions) {
@@ -1374,6 +1380,7 @@ export class AccountStore {
         // warning list is "no warnings", not a reason to refuse to boot.
         warnings: record.warnings ?? [],
         ban: record.ban ?? null,
+        removedDesktopIds: record.removedDesktopIds ?? [],
       }
       this.#normalizeDevices(user)
       this.#users.set(user.id, user)
@@ -1449,6 +1456,7 @@ export class AccountStore {
     now: number,
     enforceLimit: boolean,
   ): { token: string; notice?: AccountNotice } {
+    user.removedDesktopIds = (user.removedDesktopIds ?? []).filter((id) => id !== device.id)
     let record = user.devices.find((candidate) => candidate.id === device.id)
     if (record === undefined) {
       record = {
@@ -1456,6 +1464,7 @@ export class AccountStore {
         name: device.name,
         model: device.model,
         platform: device.platform,
+        ...(device.deviceKind === undefined ? {} : { deviceKind: device.deviceKind }),
         appVersion: device.appVersion,
         loginAt: now,
         lastSeenAt: now,
@@ -1466,6 +1475,7 @@ export class AccountStore {
       record.loginAt = now
       record.lastSeenAt = now
       record.revokedAt = null
+      if (device.deviceKind !== undefined) record.deviceKind = device.deviceKind
     }
     for (const session of this.#sessions) {
       if (session.userId === user.id && session.deviceId === device.id && session.revokedAt === null) {
@@ -1691,6 +1701,9 @@ export function validateDevice(device: DeviceInput): DeviceInput {
     name: clean(device.name, 80) || 'iPhone',
     model: clean(device.model, 80) || 'unknown',
     platform: clean(device.platform, 16) || 'ios',
+    ...(device.deviceKind === undefined
+      ? {}
+      : { deviceKind: clean(device.deviceKind, 32) || undefined }),
     appVersion: clean(device.appVersion, 40) || 'unknown',
   }
 }

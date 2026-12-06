@@ -31,6 +31,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import { ApnsClient } from './apns.js'
 import type { PublicUser } from './accounts/types.js'
 import { AccountApi } from './accounts/api.js'
+import { desktopDirectory } from './accounts/desktop-directory.js'
 import { AdminApi } from './accounts/admin.js'
 import { Enforcement } from './accounts/enforcement.js'
 import { PaidGate, isGateExempt, type GateDecision } from './accounts/gate.js'
@@ -65,7 +66,14 @@ import { SmtpMailTransport } from './mail/smtp.js'
 import { TencentMailTransport } from './mail/tencent.js'
 import { deliver, deliverActivity, deliverActivityPresence, PushRegistry, readActivity, readDevice, readNotification } from './push.js'
 import { deriveRoom, secretsEqual } from './room.js'
-import { RoomRegistry, Tunnel, saneCloseCode, type TunnelStream } from './tunnel.js'
+import {
+  BOOTSTRAP_READ_FEATURE,
+  RoomRegistry,
+  Tunnel,
+  isBootstrapReadEngine,
+  saneCloseCode,
+  type TunnelStream,
+} from './tunnel.js'
 import { createSelfHostApi, DesktopDirectory, UpdateMonitor, readDeviceHeaders } from './selfhost.js'
 import { renderSetupPage, SETUP_CSP } from './setup.js'
 import { RELAY_VERSION } from './version.js'
@@ -1198,20 +1206,80 @@ export async function startRelay(
     for (const [room, host] of hostPresence) {
       if (host.userId === user.id) online.set(host.deviceId, room)
     }
-    const desktops = (user.devices ?? [])
-      .filter((device) => device.platform !== 'ios')
-      .map((device) => ({
-        deviceId: device.id,
-        name: device.name,
-        model: device.model,
-        platform: device.platform,
-        online: online.has(device.id),
-        room: online.get(device.id) ?? null,
-      }))
-    writeJson(response, 200, { desktops })
+    writeJson(
+      response,
+      200,
+      desktopDirectory(user.devices ?? [], online, user.removedDesktopIds ?? []),
+    )
   }
 
   /** `POST /account/v1/connect` — ask a computer for a token for this phone. */
+  const serveLocalBootstrapRead = async (
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> => {
+    const user = await requireUser(request, response)
+    if (user === null) return
+    const body = await bodyJson(request)
+    const deviceId = typeof body?.deviceId === 'string' ? body.deviceId : null
+    const engine = typeof body?.engine === 'string' ? body.engine : ''
+    if (deviceId === null || engine === '') {
+      writeJson(response, 400, {
+        error: 'BAD_REQUEST',
+        message: 'deviceId and engine are required',
+      })
+      return
+    }
+    if (!isBootstrapReadEngine(engine)) {
+      writeJson(response, 400, {
+        error: 'INVALID_INPUT',
+        message: 'bootstrap-read engine is not recognized',
+      })
+      return
+    }
+    const host = [...hostPresence.values()].find(
+      (entry) => entry.userId === user.id && entry.deviceId === deviceId && entry.tunnel.alive,
+    )
+    if (host === undefined) {
+      writeJson(response, 409, {
+        error: 'DESKTOP_OFFLINE',
+        message: 'that computer is not connected',
+      })
+      return
+    }
+    if (!host.tunnel.supportsBootstrapRead) {
+      writeJson(response, 426, {
+        error: 'DESKTOP_NEEDS_UPDATE',
+        message: 'that computer does not support read-only bootstrap provisioning',
+      })
+      return
+    }
+    const phoneId = callerDeviceId(clientIdOf(request), user) ?? 'phone'
+    const phone = (user.devices ?? []).find((device) => device.id === phoneId)
+    const room = [...hostPresence.entries()].find(([, entry]) => entry === host)?.[0] ?? ''
+    try {
+      const token = await host.tunnel.provisionBootstrapRead(
+        user.id,
+        phoneId,
+        phone?.name ?? 'Phone',
+        engine,
+        2 * 60_000,
+      )
+      writeJson(response, 200, {
+        room,
+        token,
+        mode: 'bootstrap-read',
+        expiresInMs: 2 * 60_000,
+      })
+    } catch (error) {
+      log(`relay: bootstrap-read failed — ${error instanceof Error ? error.message : String(error)}`)
+      writeJson(response, 503, {
+        error: 'PROVISION_FAILED',
+        message: 'the computer did not answer',
+      })
+    }
+  }
+
   const serveLocalConnect = async (
     request: IncomingMessage,
     response: ServerResponse,
@@ -1329,6 +1397,39 @@ export async function startRelay(
                 } catch (error) {
                   log(
                     `relay: ${hostDeviceId} did not mint a token — ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  )
+                  return null
+                }
+              }
+              return null
+            },
+            supportsBootstrapRead(userId, hostDeviceId) {
+              return [...hostPresence.values()].some(
+                (host) =>
+                  host.userId === userId
+                  && host.deviceId === hostDeviceId
+                  && host.tunnel.alive
+                  && host.tunnel.supportsBootstrapRead,
+              )
+            },
+            async provisionBootstrapRead(userId, hostDeviceId, phone, ttlMs) {
+              for (const [room, host] of hostPresence) {
+                if (host.userId !== userId || host.deviceId !== hostDeviceId) continue
+                if (!host.tunnel.alive) continue
+                try {
+                  const token = await host.tunnel.provisionBootstrapRead(
+                    userId,
+                    phone.id,
+                    phone.name,
+                    phone.engine,
+                    ttlMs,
+                  )
+                  return { room, token }
+                } catch (error) {
+                  log(
+                    `relay: ${hostDeviceId} did not mint a bootstrap-read token — ${
                       error instanceof Error ? error.message : String(error)
                     }`,
                   )
@@ -1712,6 +1813,10 @@ export async function startRelay(
       // Everything else (sign-in, /me, invites) belongs to the origin service.
       if (parsedUrl.pathname === '/account/v1/desktops' && request.method === 'GET') {
         await serveLocalDesktops(request, response)
+        return
+      }
+      if (parsedUrl.pathname === '/account/v1/bootstrap-read' && request.method === 'POST') {
+        await serveLocalBootstrapRead(request, response)
         return
       }
       if (parsedUrl.pathname === '/account/v1/connect' && request.method === 'POST') {
@@ -2552,6 +2657,10 @@ export async function startRelay(
       // A build older than this header keeps the JSON + base64 spelling, which
       // is what makes a relay deployment and a desktop update independent.
       const binaryFrames = request.headers['x-mizar-tunnel-frames'] === 'binary'
+      const tunnelFeatures = String(request.headers['x-mizar-tunnel-features'] ?? '')
+        .split(',')
+        .map((feature) => feature.trim())
+      const bootstrapRead = tunnelFeatures.includes(BOOTSTRAP_READ_FEATURE)
       const tunnel = new Tunnel(
         {
           send: (text) => host.send(text),
@@ -2565,6 +2674,7 @@ export async function startRelay(
         config.requestTimeoutMs,
         8 * 1024 * 1024,
         binaryFrames,
+        bootstrapRead,
       )
 
       const displaced = rooms.register(room, tunnel)
@@ -2644,6 +2754,7 @@ export async function startRelay(
           // before it sends any. Both directions are on or off together: a
           // half-negotiated direction would be a framing bug waiting to happen.
           ...(binaryFrames ? { wsMsgBinary: true } : {}),
+          ...(bootstrapRead ? { features: [BOOTSTRAP_READ_FEATURE] } : {}),
         }),
       )
     })

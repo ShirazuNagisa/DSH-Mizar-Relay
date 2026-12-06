@@ -120,6 +120,34 @@ describe('Tunnel.request', () => {
   })
 })
 
+describe('Tunnel bootstrap-read provisioning', () => {
+  it('refuses an old desktop without writing the normal provision opcode', async () => {
+    const socket = new FakeSocket()
+    const tunnel = makeTunnel(socket)
+    await expect(
+      tunnel.provisionBootstrapRead('u1', 'phone', 'Phone', 'dsh', 60_000),
+    ).rejects.toThrow('read-only bootstrap')
+    expect(socket.frames()).toEqual([])
+    expect(tunnel.supportsBootstrapRead).toBe(false)
+  })
+
+  it('uses provision-read only after the feature was advertised', async () => {
+    const socket = new FakeSocket()
+    const tunnel = new Tunnel(socket, 1000, 8 * 1024 * 1024, false, true)
+    const pending = tunnel.provisionBootstrapRead('u1', 'phone', 'Phone', 'dsh', 60_000)
+    const frame = socket.last()
+    expect(frame).toMatchObject({
+      t: 'provision-read',
+      accountId: 'u1',
+      phoneDeviceId: 'phone',
+      engine: 'dsh',
+      ttlMs: 60_000,
+    })
+    socket.reply({ t: 'provision-result', id: frame['id'], token: 'mz_readonly' })
+    await expect(pending).resolves.toBe('mz_readonly')
+  })
+})
+
 describe('Tunnel teardown', () => {
   it('fails in-flight requests the moment the socket closes', async () => {
     const socket = new FakeSocket()

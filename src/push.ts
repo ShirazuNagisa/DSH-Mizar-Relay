@@ -38,6 +38,15 @@ export interface PushDevice {
   /** Which service the token belongs to, and therefore which client sends it. */
   readonly platform: PushPlatform
   /**
+   * What kind of iOS install this is: phone, tablet, Mac Catalyst /
+   * Designed-for-iPad, or simulator.
+   *
+   * Missing on older builds. A `mac` or `simulator` registration is kept for
+   * diagnostics but must not receive alerts or Live Activity pushes: it shares
+   * the Mac's notification centre rather than a phone's.
+   */
+  readonly deviceClass?: 'phone' | 'pad' | 'mac' | 'simulator'
+  /**
    * Android's data-only wire capability.
    *
    * Missing means the registration predates the versioned Android protocol and
@@ -137,6 +146,15 @@ export interface PushRequest {
    */
   readonly androidAllowedDeviceIds?: readonly string[] | null
   /**
+   * iOS devices authorized to receive this alert.
+   *
+   * Separate from `androidAllowedDeviceIds` on purpose: Android keeps its
+   * current mechanism while iOS gets the engine-scope/peer filter. Missing keeps
+   * the legacy broadcast behavior for old hosts; `null` means a malformed
+   * audience and no iOS device receives it.
+   */
+  readonly iosAllowedDeviceIds?: readonly string[] | null
+  /**
    * Devices the plugin has already decided are looking at the app.
    *
    * Empty means everybody. Skipped rather than refused: the plugin's evidence is
@@ -235,6 +253,11 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
   const mutedKinds = readMutedKinds(record['mutedKinds'])
 
   const platform: PushPlatform = record['platform'] === 'android' ? 'android' : 'ios'
+  const rawDeviceClass = record['deviceClass']
+  const deviceClass = rawDeviceClass === 'phone' || rawDeviceClass === 'pad' ||
+    rawDeviceClass === 'mac' || rawDeviceClass === 'simulator'
+    ? rawDeviceClass
+    : undefined
   if (platform === 'android') {
     if (token.length > MAX_ANDROID_TOKEN_LENGTH || !ANDROID_TOKEN.test(token)) return null
     return {
@@ -269,6 +292,7 @@ export function readDevice(value: unknown): Omit<PushDevice, 'registeredAt'> | n
     deviceId,
     token,
     platform,
+    ...(deviceClass === undefined ? {} : { deviceClass }),
     // The safe direction for an unknown value: the production host refuses a
     // sandbox token loudly, while the sandbox host silently accepts nothing a
     // real device sent.
@@ -328,6 +352,7 @@ export function readNotification(value: unknown): PushRequest | null {
   const callId = record['callId']
   const reason = record['reason']
   const androidAllowedDeviceIds = readAllowedDeviceIds(record['allowedDeviceIds'])
+  const iosAllowedDeviceIds = readAllowedDeviceIds(record['iosAllowedDeviceIds'])
   const isV2End = snapshotVersion !== undefined
   if (isV2End && snapshotVersion !== 2) return null
   if (sentAt !== undefined &&
@@ -365,6 +390,7 @@ export function readNotification(value: unknown): PushRequest | null {
       : {}),
     ...(reason === 'completed' || reason === 'interrupted' ? { reason } : {}),
     ...(androidAllowedDeviceIds === undefined ? {} : { androidAllowedDeviceIds }),
+    ...(iosAllowedDeviceIds === undefined ? {} : { iosAllowedDeviceIds }),
     exceptDeviceIds: readExceptDeviceIds(record['exceptDeviceIds']),
   }
 }
@@ -1131,6 +1157,10 @@ export async function deliver(
     request.androidAllowedDeviceIds === undefined ||
     (request.androidAllowedDeviceIds !== null &&
       request.androidAllowedDeviceIds.includes(device.deviceId))
+  const iosAuthorized = (device: PushDevice): boolean =>
+    request.iosAllowedDeviceIds === undefined ||
+    (request.iosAllowedDeviceIds !== null &&
+      request.iosAllowedDeviceIds.includes(device.deviceId))
 
   /** Deliver the alert to every device the plugin did not exclude. */
   async function deliverAlerts(): Promise<void> {
@@ -1165,6 +1195,11 @@ export async function deliver(
     for (const device of devices) {
       if (excluded.has(device.deviceId) || device.mutedKinds.includes(request.kind)) continue
       if (device.platform === 'android' && !androidV1Authorized(device)) continue
+      if (device.platform === 'ios' && !iosAuthorized(device)) continue
+      // A Mac Catalyst / Designed-for-iPad / simulator install shares the
+      // Mac's notification centre. It is not a mobile alert recipient.
+      if (device.platform === 'ios' &&
+        (device.deviceClass === 'mac' || device.deviceClass === 'simulator')) continue
       if (seenTokens.has(device.token)) continue
       seenTokens.add(device.token)
       recipients.push(device)
@@ -1505,6 +1540,20 @@ export interface ActivityRequest {
   readonly sentAt?: number
   /** Stable identity for the Android v1 activity event, across retries. */
   readonly eventId?: string
+  /**
+   * How long the card stays fresh, in seconds, when this host promises the
+   * maintenance heartbeat.
+   *
+   * Absent on an older desktop: its cards keep the old no-stale behaviour
+   * instead of turning offline after three minutes without a heartbeat.
+   */
+  readonly staleAfter?: number
+  /**
+   * A repeated authoritative snapshot whose purpose is refreshing iOS's
+   * `stale-date`. Android's Live Update skips it so the existing Android
+   * mechanism does not gain a 60-second update stream.
+   */
+  readonly heartbeat?: boolean
 }
 
 /** How many rows a card may carry. Mirrors the app's own cap. */
@@ -1537,6 +1586,7 @@ export function readActivity(value: unknown): ActivityRequest | null {
   let snapshotVersion: number | undefined
   let sentAt: number | undefined
   let eventId: string | undefined
+  let staleAfter: number | undefined
   if (isV2) {
     const rawHostId = record['hostId']
     const rawHostName = record['hostName']
@@ -1554,11 +1604,16 @@ export function readActivity(value: unknown): ActivityRequest | null {
       (typeof rawEventId !== 'string' || rawEventId === '' || rawEventId.length > MAX_ACTIVITY_ID_LENGTH)) {
       return null
     }
+    const rawStaleAfter = record['staleAfter']
+    if (rawStaleAfter !== undefined &&
+      (typeof rawStaleAfter !== 'number' || !Number.isFinite(rawStaleAfter) ||
+        rawStaleAfter < 30 || rawStaleAfter > 3_600)) return null
     hostId = rawHostId
     hostName = activityDisplay(rawHostName, 140)
     snapshotVersion = rawVersion as number
     sentAt = rawSentAt
     eventId = rawEventId as string | undefined
+    staleAfter = rawStaleAfter as number | undefined
   }
   const raw = record['rows']
   if (!Array.isArray(raw)) return null
@@ -1620,6 +1675,8 @@ export function readActivity(value: unknown): ActivityRequest | null {
       sentAt,
       ...(typeof record['revision'] === 'number' ? { revision: record['revision'] } : {}),
       ...(eventId === undefined ? {} : { eventId }),
+      ...(staleAfter === undefined ? {} : { staleAfter }),
+      ...(record['heartbeat'] === true ? { heartbeat: true } : {}),
     } : {}),
   }
 }
@@ -1757,6 +1814,7 @@ export async function deliverActivity(
   const fcm = options.fcm ?? null
   if (
     fcm !== null &&
+    request.heartbeat !== true &&
     snapshotAccepted &&
     request.hostId !== undefined &&
     request.sentAt !== undefined &&
@@ -1818,8 +1876,13 @@ export async function deliverActivity(
   await Promise.all(
     devices.map(async (device): Promise<void> => {
       // Android has no Live Activity, and a phone whose app is looking at the
-      // app is drawing a card from its own state.
-      if (device.platform !== 'ios' || excluded.has(device.deviceId)) return
+      // app is drawing a card from its own state. A Mac/simulator registration
+      // has no Dynamic Island and is skipped for the same reason.
+      if (device.platform !== 'ios' || excluded.has(device.deviceId) ||
+        device.deviceClass === 'mac' || device.deviceClass === 'simulator') return
+      // A heartbeat is a v2 stale-date refresh only; an older card gets its
+      // real updates and ends through the existing paths.
+      if (request.heartbeat === true && device.liveActivityVersion !== 2) return
       const groupHasV2 = options.registry
         .devicesForActivityToken(device.token, device.environment ?? 'production')
         .some(({ device: member }) => member.liveActivityVersion === 2)
@@ -1990,6 +2053,12 @@ async function deliverAggregatedActivity(
       return { sent: 0, failed: 1, dropped: 0 }
     }
 
+    // A heartbeat only refreshes an existing card. It must never create one
+    // after the operator swiped it away or Apple retired its token.
+    if (activityToken === null && request.heartbeat === true) {
+      return { sent: 0, failed: 0, dropped: 0 }
+    }
+
     if (activityToken !== null) {
       const result = await sendToTheRightApple(where, (actualEnvironment) =>
         options.apns.sendLiveActivityUpdate({
@@ -1998,6 +2067,7 @@ async function deliverAggregatedActivity(
           rows: request.rows,
           approvals: request.approvals,
           contentState,
+          ...(request.staleAfter === undefined ? {} : { staleAfter: request.staleAfter }),
         }),
       )
       if (result.delivered) return { sent: 1, failed: 0, dropped: 0 }
@@ -2011,6 +2081,7 @@ async function deliverAggregatedActivity(
       options.log(
         `push: retired aggregate live-activity token for ${recipient.device.deviceId} (${result.status} ${result.reason ?? ''})`.trim(),
       )
+      if (request.heartbeat === true) return { sent: 0, failed: 0, dropped: 1 }
       if (request.phase !== 'start') return { sent: 0, failed: 0, dropped: 1 }
     } else if (request.phase !== 'start') {
       return { sent: 0, failed: 0, dropped: 0 }
@@ -2037,6 +2108,7 @@ async function deliverAggregatedActivity(
         rows: request.rows,
         approvals: request.approvals,
         contentState,
+        ...(request.staleAfter === undefined ? {} : { staleAfter: request.staleAfter }),
         alert: { title: 'DSH-Mizar', body: contentState.rows[0]?.title ?? '' },
       }),
     )
@@ -2065,6 +2137,10 @@ export async function deliverActivityPresence(
 ): Promise<void> {
   if (options.apns === null) return
   const request: ActivityRequest = { phase: 'update', rows: [], approvals: [], exceptDeviceIds: [] }
-  await Promise.all(options.registry.devices(room).filter((device) => device.platform === 'ios' && device.liveActivityVersion === 2)
-    .map((device) => deliverAggregatedActivity(options as { registry: PushRegistry; apns: ApnsClient; log: (message: string) => void }, room, device, request)))
+  await Promise.all(options.registry.devices(room).filter((device) =>
+    device.platform === 'ios' &&
+    device.liveActivityVersion === 2 &&
+    device.deviceClass !== 'mac' &&
+    device.deviceClass !== 'simulator',
+  ).map((device) => deliverAggregatedActivity(options as { registry: PushRegistry; apns: ApnsClient; log: (message: string) => void }, room, device, request)))
 }

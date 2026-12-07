@@ -1647,6 +1647,91 @@ describe('notifying a room', () => {
     })
   })
 
+  it('uses the iOS-only audience without changing the Android field', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'iphone-a',
+      token: 'deadbeef',
+      environment: 'sandbox',
+    })
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'iphone-b',
+      token: 'feedface',
+      environment: 'sandbox',
+    })
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      hostId: 'host-a',
+      eventId: 'question-ios-audience',
+      callId: 'call-1',
+      sentAt: 1_700_000_000_000,
+      allowedDeviceIds: ['iphone-b'],
+      iosAllowedDeviceIds: ['iphone-a'],
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0 })
+    expect(received).toHaveLength(1)
+    expect(received[0]?.path).toContain('deadbeef')
+    expect(received[0]?.path).not.toContain('feedface')
+  })
+
+  it('never treats a Mac Catalyst registration as a phone alert recipient', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'mac-catalyst',
+      token: 'deadbeef',
+      environment: 'sandbox',
+      deviceClass: 'mac',
+    })
+
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      hostId: 'host-a',
+      eventId: 'question-mac',
+      callId: 'call-1',
+      sentAt: 1_700_000_000_000,
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 0, failed: 0 })
+    expect(received).toHaveLength(0)
+  })
+
+  it('skips Android Live Update for an iOS heartbeat', async () => {
+    const authority = await startFakeApple()
+    const googleAuthority = await startFakeGoogle()
+    const base = await boot(authority, {}, fcmConfig(googleAuthority))
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'iphone',
+      token: 'deadbeef',
+      environment: 'sandbox',
+      liveActivityVersion: 2,
+      liveActivityToken: 'aaaaaaaa',
+    })
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'android-v1',
+      token: ANDROID_TOKEN,
+      platform: 'android',
+      androidPushVersion: 1,
+    })
+
+    const reply = await post(base, '/push/v1/activity', MAC_A, {
+      ...v2Snapshot('host-a', 'update', [{
+        sessionId: 'visible',
+        title: 'Still running',
+        runningSince: 1_700_000_000_000,
+        allowedDeviceIds: ['android-v1', 'iphone'],
+      }], 1),
+      staleAfter: 180,
+      heartbeat: true,
+    })
+    expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0 })
+    expect(googleReceived.filter((entry) => entry.path !== '/token')).toHaveLength(0)
+    expect(received).toHaveLength(1)
+    const payload = JSON.parse(received[0]?.body ?? '{}') as { aps: { 'stale-date'?: number } }
+    expect(payload.aps['stale-date']).toEqual(expect.any(Number))
+  })
+
   it('projects authoritative active and idle Android activity over FCM without APNs', async () => {
     const googleAuthority = await startFakeGoogle()
     const base = await boot(null, {}, fcmConfig(googleAuthority))

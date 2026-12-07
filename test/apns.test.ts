@@ -297,7 +297,13 @@ describe('starting a Live Activity from the computer', () => {
 
   it('carries attributes, content state, and the alert a start needs', () => {
     const payload = buildLiveActivityStartPayload(
-      { token: 'start1', environment: 'sandbox', rows, alert: { title: 'DSH-Mizar', body: 'Refactor' } },
+      {
+        token: 'start1',
+        environment: 'sandbox',
+        rows,
+        staleAfter: 180,
+        alert: { title: 'DSH-Mizar', body: 'Refactor' },
+      },
       1_700_000_060_000,
     )
     expect(payload).toEqual({
@@ -324,6 +330,7 @@ describe('starting a Live Activity from the computer', () => {
           ],
           approvals: [],
         },
+        'stale-date': 1_700_000_240,
         alert: { title: 'DSH-Mizar', body: 'Refactor' },
       },
     })
@@ -331,7 +338,7 @@ describe('starting a Live Activity from the computer', () => {
 
   it('brings an existing activity up to date without attributes or an alert', () => {
     const payload = buildLiveActivityUpdatePayload(
-      { token: 'activity1', environment: 'sandbox', rows },
+      { token: 'activity1', environment: 'sandbox', rows, staleAfter: 180 },
       1_700_000_060_000,
     )
     expect(payload).toEqual({
@@ -350,6 +357,7 @@ describe('starting a Live Activity from the computer', () => {
           ],
           approvals: [],
         },
+        'stale-date': 1_700_000_240,
       },
     })
   })

@@ -206,6 +206,11 @@ export interface ApnsLiveActivityStart {
   readonly approvals?: readonly ApnsActivityApproval[]
   /** A pre-aggregated content state for multi-host devices. */
   readonly contentState?: AggregatedActivityContentState
+  /**
+   * How long the card stays fresh, when the host promises a heartbeat.
+   * Absent on older desktops, whose cards must not gain a stale date.
+   */
+  readonly staleAfter?: number
   /** The banner that accompanies the start. */
   readonly alert: { readonly title: string; readonly body: string }
 }
@@ -220,6 +225,8 @@ export interface ApnsLiveActivityUpdate {
   readonly approvals?: readonly ApnsActivityApproval[]
   /** A pre-aggregated content state for multi-host devices. */
   readonly contentState?: AggregatedActivityContentState
+  /** How long the card stays fresh, when the host promises a heartbeat. */
+  readonly staleAfter?: number
 }
 
 /** How long a signed JWT is reused before it is minted again. */
@@ -344,6 +351,15 @@ export function buildPayload(
  * There are no dates in it, so no encoding strategy can disagree about it.
  */
 const FINISHED_CONTENT_STATE = { rows: [] as const } as const
+
+/**
+ * How long an iOS Live Activity stays fresh without a state push.
+ *
+ * The host republishes its card every 60 seconds while a session is active.
+ * Three heartbeats give APNs coalescing and one lost update room before the
+ * system marks the card stale and the widget draws「离线」.
+ */
+export const LIVE_ACTIVITY_STALE_AFTER_SECONDS = 180
 
 /**
  * Build the silent wake that asks the app to end its own card.
@@ -509,6 +525,9 @@ export function buildLiveActivityStartPayload(
       'attributes-type': 'DSHMizarActivityAttributes',
       attributes: {},
       'content-state': start.contentState ?? buildLiveActivityContentState(start.rows, now, start.approvals ?? []),
+      ...(start.staleAfter === undefined
+        ? {}
+        : { 'stale-date': Math.floor(now / 1000) + start.staleAfter }),
       alert: { title: activityAlertText(start.alert.title, 64), body: activityAlertText(start.alert.body, 128) },
     },
   }
@@ -533,6 +552,9 @@ export function buildLiveActivityUpdatePayload(
       timestamp: Math.floor(now / 1000),
       event: 'update',
       'content-state': update.contentState ?? buildLiveActivityContentState(update.rows, now, update.approvals ?? []),
+      ...(update.staleAfter === undefined
+        ? {}
+        : { 'stale-date': Math.floor(now / 1000) + update.staleAfter }),
     },
   }
 }

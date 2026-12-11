@@ -188,6 +188,14 @@ export interface ApnsSilentEnd {
   readonly token: string
   /** Which APNs minted the token. */
   readonly environment: ApnsEnvironment
+  /**
+   * Which aggregate the end describes.
+   *
+   * `2` means the relay saw every authorized host report an empty snapshot, so
+   * the app may end the one shared card locally. Older desktops describe one
+   * computer, and the app must not take another computer's running card down.
+   */
+  readonly snapshotVersion?: 2
 }
 
 /** A Live Activity to start on a phone that has none. */
@@ -227,6 +235,14 @@ export interface ApnsLiveActivityUpdate {
   readonly contentState?: AggregatedActivityContentState
   /** How long the card stays fresh, when the host promises a heartbeat. */
   readonly staleAfter?: number
+  /**
+   * How urgently the system should deliver this update.
+   *
+   * A heartbeat carries nothing new; priority 5 keeps it out of Apple's
+   * ActivityKit budget while a state change stays at 10. `undefined` means 10,
+   * which is the old behaviour for every caller that predates heartbeats.
+   */
+  readonly priority?: 5 | 10
 }
 
 /** How long a signed JWT is reused before it is minted again. */
@@ -368,12 +384,16 @@ export const LIVE_ACTIVITY_STALE_AFTER_SECONDS = 180
  * for the background handler, not for the Lock Screen, and an alert would make
  * every finished turn ring twice.
  */
-export function buildSilentEndPayload(now: number): Record<string, unknown> {
+export function buildSilentEndPayload(
+  now: number,
+  snapshotVersion?: 2,
+): Record<string, unknown> {
   return {
     aps: {
       'content-available': 1,
     },
     mizarEndLiveActivity: true,
+    ...(snapshotVersion === undefined ? {} : { snapshotVersion }),
     timestamp: Math.floor(now / 1000),
   }
 }
@@ -522,6 +542,10 @@ export function buildLiveActivityStartPayload(
     aps: {
       timestamp: Math.floor(now / 1000),
       event: 'start',
+      // iOS 18 and later only issues the per-activity token to the app when the
+      // start payload asks for one. Without this key the card appears but the
+      // relay never receives the token it needs to update or end it.
+      'input-push-token': 1,
       'attributes-type': 'DSHMizarActivityAttributes',
       attributes: {},
       'content-state': start.contentState ?? buildLiveActivityContentState(start.rows, now, start.approvals ?? []),
@@ -677,10 +701,13 @@ export class ApnsClient {
     // Built once per call, so both timestamps in one payload agree even if the
     // clock ticks between them.
     const payload = JSON.stringify(buildLiveActivityEndPayload(Date.now()))
+    // An end is the one activity push worth storing for a while: a phone that
+    // is temporarily unreachable must still learn that the turn stopped. An
+    // update or a start kept for an hour would describe work that moved on.
     return await this.#deliverActivity(
       { deviceToken: end.token, environment: end.environment },
       payload,
-      (freshToken) => this.#liveActivityHeaders(end.token, payload, freshToken),
+      (freshToken) => this.#liveActivityHeaders(end.token, payload, freshToken, 10, 3_600),
     )
   }
 
@@ -693,7 +720,7 @@ export class ApnsClient {
    * which enumerates its activities locally and ends the finished one.
    */
   async sendSilentActivityEnd(end: ApnsSilentEnd): Promise<ApnsResult> {
-    const payload = JSON.stringify(buildSilentEndPayload(Date.now()))
+    const payload = JSON.stringify(buildSilentEndPayload(Date.now(), end.snapshotVersion))
     return await this.#deliverActivity(
       { deviceToken: end.token, environment: end.environment },
       payload,
@@ -735,7 +762,13 @@ export class ApnsClient {
     return await this.#deliverActivity(
       { deviceToken: update.token, environment: update.environment },
       payload,
-      (freshToken) => this.#liveActivityHeaders(update.token, payload, freshToken),
+      (freshToken) => this.#liveActivityHeaders(
+        update.token,
+        payload,
+        freshToken,
+        update.priority ?? 10,
+        0,
+      ),
     )
   }
 
@@ -755,6 +788,8 @@ export class ApnsClient {
     token: string,
     payload: string,
     freshToken: boolean,
+    priority: 5 | 10 = 10,
+    expirationSeconds = 0,
   ): Record<string, string | number> {
     return {
       [constants.HTTP2_HEADER_METHOD]: 'POST',
@@ -766,14 +801,17 @@ export class ApnsClient {
       // that as one would be wrong, and one that retried it would retry forever.
       'apns-topic': `${this.#config.topic}.push-type.liveactivity`,
       'apns-push-type': 'liveactivity',
-      // Apple accepts an activity push at priority 10 only. A deferred one would
-      // arrive after the phone had stopped showing the activity.
-      'apns-priority': 10,
-      // Every event describes work that is happening now: an end kept for later
-      // counts down something that already stopped, a start kept for later
-      // announces a session that is finished, an update kept for later is a card
-      // that is wrong in both directions.
-      'apns-expiration': 0,
+      // Apple accepts an activity push at 5 or 10. Priority 10 counts toward the
+      // ActivityKit budget; 5 does not. A heartbeat carries no new state, so it
+      // asks for 5 and lets a real change ask for 10.
+      'apns-priority': priority,
+      // A start or an update describes work that is happening now: kept for
+      // later, it is a card that is wrong in both directions. An end is the
+      // exception -- a phone that is briefly unreachable still needs it -- and
+      // its caller passes a window.
+      'apns-expiration': expirationSeconds === 0
+        ? 0
+        : Math.floor(Date.now() / 1000) + expirationSeconds,
       'content-type': 'application/json',
       [constants.HTTP2_HEADER_CONTENT_LENGTH]: Buffer.byteLength(payload),
     }

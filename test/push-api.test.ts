@@ -618,6 +618,86 @@ describe('v2 activity snapshot aggregation', () => {
     expect(activityEnds).toBe(2)
   })
 
+  it('wakes the phone instead of dropping an aggregate end for a retired activity token', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-a', token: 'aaaa', environment: 'sandbox',
+      liveActivityVersion: 2, liveActivityToken: '1111',
+    })
+    // A card the relay believes is up. The token it holds is the old one.
+    await post(base, '/push/v1/activity', MAC_A, v2Snapshot('host-a', 'update', [
+      { sessionId: 'session-a', title: 'Running', runningSince: Date.now() },
+    ], 1))
+
+    received = []
+    answerFor = (request) => {
+      if (request.path === '/3/device/1111') {
+        return { status: 410, body: '{"reason":"ExpiredToken"}' }
+      }
+      return { status: 200 }
+    }
+    const reply = await post(base, '/push/v1/activity', MAC_A, v2Snapshot('host-a', 'update', [], 2))
+
+    expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0 })
+    const pushes = received.map((entry) => ({
+      path: entry.path,
+      type: entry.headers['apns-push-type'],
+    }))
+    // The dead card is cleared, then the phone's alert token gets the silent
+    // wake that lets the app end the card whose token never reached us.
+    expect(pushes).toEqual([
+      { path: '/3/device/1111', type: 'liveactivity' },
+      { path: '/3/device/aaaa', type: 'background' },
+    ])
+    const wake = JSON.parse(received[1]?.body ?? '{}') as {
+      mizarEndLiveActivity?: boolean
+      snapshotVersion?: number
+    }
+    expect(wake).toMatchObject({ mizarEndLiveActivity: true, snapshotVersion: 2 })
+  })
+
+  it('wakes the phone when a v2 notify end finds only a retired activity token', async () => {
+    const authority = await startFakeApple()
+    const base = await boot(authority)
+    await post(base, '/push/v1/register', MAC_A, {
+      deviceId: 'phone-a', token: 'aaaa', environment: 'sandbox',
+      liveActivityVersion: 2, liveActivityToken: '1111',
+    })
+
+    received = []
+    answerFor = (request) => {
+      if (request.path === '/3/device/1111') {
+        return { status: 410, body: '{"reason":"ExpiredToken"}' }
+      }
+      return { status: 200 }
+    }
+    const reply = await post(base, '/push/v1/notify', MAC_A, {
+      ...notification,
+      endLiveActivity: true,
+      snapshotVersion: 2,
+      sentAt: Date.now(),
+      revision: 0,
+    })
+
+    expect(reply.status).toBe(200)
+    const pushes = received
+      .filter((entry) => entry.path === '/3/device/1111' || entry.headers['apns-push-type'] === 'background')
+      .map((entry) => ({
+        path: entry.path,
+        type: entry.headers['apns-push-type'],
+      }))
+    expect(pushes).toEqual([
+      { path: '/3/device/1111', type: 'liveactivity' },
+      { path: '/3/device/aaaa', type: 'background' },
+    ])
+    const wake = JSON.parse(received.find((entry) => entry.headers['apns-push-type'] === 'background')?.body ?? '{}') as {
+      mizarEndLiveActivity?: boolean
+      snapshotVersion?: number
+    }
+    expect(wake).toMatchObject({ mizarEndLiveActivity: true, snapshotVersion: 2 })
+  })
+
   it('sends offline only when the current tunnel closes, not when a displaced tunnel closes', async () => {
     const authority = await startFakeApple()
     const base = await boot(authority)
@@ -905,7 +985,9 @@ describe('notifying a room', () => {
     for (const end of ends) {
       expect(end.headers['apns-topic']).toBe('me.shirazu.dshmizar.push-type.liveactivity')
       expect(String(end.headers['apns-priority'])).toBe('10')
-      expect(String(end.headers['apns-expiration'])).toBe('0')
+      // An end is stored for an hour, unlike a start or update: a phone in a
+      // tunnel/coverage gap must still learn that the turn stopped.
+      expect(Number(end.headers['apns-expiration'])).toBeGreaterThan(Date.now() / 1000)
       expect(end.headers['content-type']).toBe('application/json')
       const payload = JSON.parse(end.body) as { aps: Record<string, unknown> }
       expect(payload.aps['event']).toBe('end')
@@ -944,6 +1026,8 @@ describe('notifying a room', () => {
     expect(String(start?.headers['apns-priority'])).toBe('10')
     const startBody = JSON.parse(start?.body ?? '{}') as { aps: Record<string, unknown> }
     expect(startBody.aps['event']).toBe('start')
+    // iOS 18+ needs this before it hands the app the card's update token.
+    expect(startBody.aps['input-push-token']).toBe(1)
     expect(startBody.aps['attributes-type']).toBe('DSHMizarActivityAttributes')
     expect(startBody.aps['attributes']).toEqual({})
     const content = startBody.aps['content-state'] as {
@@ -1728,6 +1812,8 @@ describe('notifying a room', () => {
     expect(reply.json).toMatchObject({ ok: true, sent: 1, failed: 0 })
     expect(googleReceived.filter((entry) => entry.path !== '/token')).toHaveLength(0)
     expect(received).toHaveLength(1)
+    // A heartbeat repeats state; it must not spend the priority-10 budget.
+    expect(String(received[0]?.headers['apns-priority'])).toBe('5')
     const payload = JSON.parse(received[0]?.body ?? '{}') as { aps: { 'stale-date'?: number } }
     expect(payload.aps['stale-date']).toEqual(expect.any(Number))
   })

@@ -27,6 +27,7 @@ import {
   apnsOrigin,
   buildLiveActivityEndPayload,
   buildLiveActivityStartPayload,
+  buildSilentEndPayload,
   buildLiveActivityUpdatePayload,
   buildPayload,
   providerToken,
@@ -269,6 +270,18 @@ describe('payloads', () => {
       },
     })
   })
+
+  it('marks an aggregate silent end so the app can end its shared card locally', () => {
+    expect(buildSilentEndPayload(1_700_000_000_000, 2)).toEqual({
+      aps: { 'content-available': 1 },
+      mizarEndLiveActivity: true,
+      snapshotVersion: 2,
+      timestamp: 1_700_000_000,
+    })
+    // A legacy end describes one computer and must not be treated as the
+    // aggregate, so it carries no version.
+    expect(buildSilentEndPayload(1_700_000_000_000)).not.toHaveProperty('snapshotVersion')
+  })
 })
 
 describe('starting a Live Activity from the computer', () => {
@@ -310,6 +323,10 @@ describe('starting a Live Activity from the computer', () => {
       aps: {
         timestamp: 1_700_000_060,
         event: 'start',
+        // iOS 18+ only issues the per-activity token to the app when the start
+        // payload asks for one; without it the card appears but the relay can
+        // never address it for an update or an end.
+        'input-push-token': 1,
         // The type name has to match the app's attributes type exactly: this is
         // how the system finds the right widget for an activity nobody asked
         // for locally.
@@ -897,10 +914,11 @@ describe('ending a Live Activity', () => {
     // retried forever.
     expect(sent?.headers['apns-topic']).toBe('me.shirazu.dshmizar.push-type.liveactivity')
     expect(sent?.headers['apns-push-type']).toBe('liveactivity')
-    // Activity pushes are accepted at priority 10 only, and an end event is
-    // never worth holding: the activity has already stopped.
+    // An end is urgent; Apple accepts 5 or 10, and 10 delivers immediately.
     expect(String(sent?.headers['apns-priority'])).toBe('10')
-    expect(String(sent?.headers['apns-expiration'])).toBe('0')
+    // Unlike a start or an update, an end is worth storing for a phone that is
+    // briefly unreachable: otherwise a spot of bad coverage loses it forever.
+    expect(String(sent?.headers['apns-expiration'])).toBe('1700003600')
     expect(sent?.headers['content-type']).toBe('application/json')
     expect(JSON.parse(sent?.body ?? '{}')).toEqual({
       aps: {

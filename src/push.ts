@@ -1348,20 +1348,40 @@ export async function deliver(
             const activityToken = recipient.device.liveActivityToken
             if (activityToken === null && !startPending && recipient.device.liveActivityStartToken === null) return
             options.registry.markLiveActivityEndForToken(device.token, environment)
-            const result = activityToken !== null
-              ? await sendToTheRightApple(where, (actualEnvironment) =>
-                  apnsClient.sendLiveActivityEnd({ token: activityToken, environment: actualEnvironment }),
+            let result: ApnsResult
+            if (activityToken !== null) {
+              result = await sendToTheRightApple(where, (actualEnvironment) =>
+                apnsClient.sendLiveActivityEnd({ token: activityToken, environment: actualEnvironment }),
+              )
+              if (result.delivered) return
+              if (result.unregistered) {
+                // The address is dead, but the phone may still show a card
+                // whose token never reached this relay. Clear it and wake the
+                // app below.
+                options.registry.clearLiveActivityTokenForGroup(device.token, environment, activityToken)
+                options.log(
+                  `push: retired aggregate live-activity token for ${device.deviceId} (${result.status} ${result.reason ?? ''})`.trim(),
                 )
-              : await sendToTheRightApple(where, (actualEnvironment) =>
-                  apnsClient.sendSilentActivityEnd({ token: device.token, environment: actualEnvironment }),
-                )
-            if (result.unregistered && activityToken !== null) {
-              options.registry.clearLiveActivityTokenForGroup(device.token, environment, activityToken)
-            } else if (!result.delivered) {
-              // Only a delivered end or a 410 for this activity token should
-              // suppress later reconciliations. Transient failures must retry.
+              } else {
+                // Only a delivered end or a 410 for this activity token should
+                // suppress later reconciliations. Transient failures must retry.
+                options.registry.forgetLiveActivityEndForToken(device.token, environment)
+                options.log(`push: aggregate activity end failed for ${device.deviceId} (${result.status})`)
+                return
+              }
+            }
+            result = await sendToTheRightApple(where, (actualEnvironment) =>
+              apnsClient.sendSilentActivityEnd({
+                token: device.token,
+                environment: actualEnvironment,
+                snapshotVersion: 2,
+              }),
+            )
+            if (!result.delivered) {
               options.registry.forgetLiveActivityEndForToken(device.token, environment)
-              options.log(`push: aggregate activity end failed for ${device.deviceId} (${result.status})`)
+              options.log(
+                `push: aggregate silent end failed for ${device.deviceId} (${result.status} ${result.reason ?? 'no reason'})`,
+              )
             }
           })
           return
@@ -2034,21 +2054,40 @@ async function deliverAggregatedActivity(
         return { sent: 0, failed: 0, dropped: 0 }
       }
       options.registry.markLiveActivityEndForToken(device.token, environment)
-      const result = activityToken !== null
-        ? await sendToTheRightApple(where, (actualEnvironment) =>
-            options.apns.sendLiveActivityEnd({ token: activityToken, environment: actualEnvironment }),
+      let result: ApnsResult
+      if (activityToken !== null) {
+        result = await sendToTheRightApple(where, (actualEnvironment) =>
+          options.apns.sendLiveActivityEnd({ token: activityToken, environment: actualEnvironment }),
+        )
+        if (result.delivered) return { sent: 1, failed: 0, dropped: 0 }
+        if (result.unregistered) {
+          // Apple no longer knows this card, but that is not proof the phone
+          // has none: a push-to-start card whose activity token never reached
+          // this relay is exactly the case the silent wake exists for. Clear
+          // the dead address and fall through to the wake.
+          options.registry.clearLiveActivityTokenForGroup(device.token, environment, activityToken)
+          options.log(
+            `push: retired aggregate live-activity token for ${recipient.device.deviceId} (${result.status} ${result.reason ?? ''})`.trim(),
           )
-        : await sendToTheRightApple(where, (actualEnvironment) =>
-            options.apns.sendSilentActivityEnd({ token: device.token, environment: actualEnvironment }),
+        } else {
+          options.registry.forgetLiveActivityEndForToken(device.token, environment)
+          options.log(
+            `push: empty aggregate live-activity end for ${device.deviceId} failed (${result.status} ${result.reason ?? 'no reason'})`,
           )
-      if (result.delivered) return { sent: 1, failed: 0, dropped: 0 }
-      if (result.unregistered && activityToken !== null) {
-        options.registry.clearLiveActivityTokenForGroup(device.token, environment, activityToken)
-        return { sent: 0, failed: 0, dropped: 1 }
+          return { sent: 0, failed: 1, dropped: 0 }
+        }
       }
+      result = await sendToTheRightApple(where, (actualEnvironment) =>
+        options.apns.sendSilentActivityEnd({
+          token: device.token,
+          environment: actualEnvironment,
+          snapshotVersion: 2,
+        }),
+      )
+      if (result.delivered) return { sent: 1, failed: 0, dropped: 0 }
       options.registry.forgetLiveActivityEndForToken(device.token, environment)
       options.log(
-        `push: empty aggregate live-activity end for ${device.deviceId} failed (${result.status} ${result.reason ?? 'no reason'})`,
+        `push: empty aggregate silent end for ${device.deviceId} failed (${result.status} ${result.reason ?? 'no reason'})`,
       )
       return { sent: 0, failed: 1, dropped: 0 }
     }
@@ -2068,6 +2107,9 @@ async function deliverAggregatedActivity(
           approvals: request.approvals,
           contentState,
           ...(request.staleAfter === undefined ? {} : { staleAfter: request.staleAfter }),
+          // A heartbeat repeats the card that is already up; it must not spend
+          // the priority-10 ActivityKit budget a real state change needs.
+          ...(request.heartbeat === true ? { priority: 5 as const } : {}),
         }),
       )
       if (result.delivered) return { sent: 1, failed: 0, dropped: 0 }

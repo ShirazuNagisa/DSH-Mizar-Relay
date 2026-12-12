@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/ShirazuNagisa/DSH-Mizar-Relay/main/
 | `--no-auto-update` | 不装每日自动更新 timer |
 | `--behind-proxy` | 服务器上已有 nginx/宝塔站点，不装 Caddy；按输出提示配置反代 |
 | `--no-tls` | 不装 Caddy（内网/调试用，客户端需要 https，不推荐） |
-| `--version v0.5.0` | 装指定版本而不是最新版 |
+| `--version v0.5.1` | 装指定版本而不是最新版 |
 
 安装器会做这些事：找 Node（没有就下载官方 LTS 到安装目录）、复制中继本体、生成
 `relay.config.json`（无账户、无额度限制，保留每 IP 600 请求/分钟的防洪限制）、生成

@@ -115,7 +115,7 @@ done
 command -v curl >/dev/null 2>&1 || fail "找不到 curl；请先安装 curl。"
 command -v tar >/dev/null 2>&1 || fail "找不到 tar；请先安装 tar。"
 
-# Strip a leading v so both v0.5.0 and 0.5.0 are accepted.
+# Strip a leading v so both v0.5.1 and 0.5.1 are accepted.
 VERSION="${VERSION#v}"
 VERSION="${VERSION#V}"
 if [ -n "$VERSION" ]; then
@@ -123,7 +123,7 @@ if [ -n "$VERSION" ]; then
     *[!0-9A-Za-z.-]*) fail_usage "--version 格式不对：$VERSION" ;;
   esac
   printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' \
-    || fail_usage "--version 格式不对：${VERSION}（应类似 v0.5.0）"
+    || fail_usage "--version 格式不对：${VERSION}（应类似 v0.5.1）"
 fi
 
 printf '\nDSH-Mizar 自建服务器安装\n%s\n\n' "$(printf '=%.0s' {1..44})"
@@ -171,7 +171,7 @@ else
   if ! VERSION="$(resolve_latest)"; then
     fail "无法从 GitHub 解析最新版本。
   请检查这台机器能否访问 github.com；也可以显式指定版本重试：
-    curl -fsSL https://raw.githubusercontent.com/$REPO/main/deploy/get.sh | sudo bash -s -- --domain $DOMAIN --version v0.5.0"
+    curl -fsSL https://raw.githubusercontent.com/$REPO/main/deploy/get.sh | sudo bash -s -- --domain $DOMAIN --version v0.5.1"
   fi
   say "最新版本：v$VERSION"
 fi

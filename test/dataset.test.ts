@@ -170,6 +170,31 @@ describe('dataset ingest', () => {
     }
   })
 
+  it('accepts an OpenCode turn and still rejects an unknown engine', async () => {
+    const server = await serve((request, response) =>
+      handleDatasetIngest(request, response, {
+        store: store(),
+        dataDir: dir,
+        maxBatchBytes: 10_000,
+        now: () => NOW,
+      }),
+    )
+    try {
+      const body = [
+        JSON.stringify(turn(1, { engine: 'opencode' })),
+        JSON.stringify(turn(2, { engine: 'not-an-engine' })),
+      ].join('\n')
+      const response = await post(server.url, `${body}\n`, { 'x-mizar-batch': 'batch-opencode' })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ accepted: 1, rejected: 1 })
+    } finally {
+      await server.close()
+    }
+    const day = join(dir, 'dataset', 'incoming', DAY)
+    const data = await readFile(join(day, 'batch-opencode.ndjson'), 'utf8')
+    expect(JSON.parse(data.trim())).toMatchObject({ engine: 'opencode' })
+  })
+
   it('is idempotent for a batch id that already exists', async () => {
     const server = await serve((request, response) =>
       handleDatasetIngest(request, response, {

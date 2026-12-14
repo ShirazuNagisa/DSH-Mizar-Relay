@@ -5,6 +5,7 @@ import {
   Tunnel,
   TunnelGoneError,
   TunnelTimeoutError,
+  isBootstrapReadEngine,
   saneCloseCode,
   type TunnelSocket,
 } from '../src/tunnel.js'
@@ -121,6 +122,14 @@ describe('Tunnel.request', () => {
 })
 
 describe('Tunnel bootstrap-read provisioning', () => {
+  it('accepts every installed engine, including OpenCode, and rejects unknown ones', () => {
+    for (const engine of ['discovery', 'dsh', 'claude', 'codex', 'opencode']) {
+      expect(isBootstrapReadEngine(engine)).toBe(true)
+    }
+    expect(isBootstrapReadEngine('not-an-engine')).toBe(false)
+    expect(isBootstrapReadEngine('')).toBe(false)
+  })
+
   it('refuses an old desktop without writing the normal provision opcode', async () => {
     const socket = new FakeSocket()
     const tunnel = makeTunnel(socket)

@@ -197,6 +197,7 @@ export function isBootstrapReadEngine(engine: string): boolean {
     || engine === 'dsh'
     || engine === 'claude'
     || engine === 'codex'
+    || engine === 'opencode'
 }
 
 /** The transport a room speaks to its computer over. */

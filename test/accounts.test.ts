@@ -449,6 +449,23 @@ describe('registration and login', () => {
     })
     expect(normal).toEqual([])
 
+    const opencode = await json(
+      base,
+      '/account/v1/bootstrap-read',
+      { deviceId: 'device-0002', engine: 'opencode' },
+      token,
+    )
+    expect(opencode.status).toBe(200)
+    expect(opencode.body['token']).toBe('mz_bootstrap_read')
+    expect(opencode.body['mode']).toBe('bootstrap-read')
+    expect(reads).toHaveLength(2)
+    expect(reads[1]).toMatchObject({
+      t: 'provision-read',
+      engine: 'opencode',
+      ttlMs: 120_000,
+    })
+    expect(normal).toEqual([])
+
     const invalid = await json(
       base,
       '/account/v1/bootstrap-read',
@@ -457,7 +474,7 @@ describe('registration and login', () => {
     )
     expect(invalid.status).toBe(400)
     expect(invalid.body['error']).toBe('INVALID_INPUT')
-    expect(reads).toHaveLength(1)
+    expect(reads).toHaveLength(2)
     expect(normal).toEqual([])
     socket.close()
   })

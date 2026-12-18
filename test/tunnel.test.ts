@@ -122,8 +122,8 @@ describe('Tunnel.request', () => {
 })
 
 describe('Tunnel bootstrap-read provisioning', () => {
-  it('accepts every installed engine, including OpenCode, and rejects unknown ones', () => {
-    for (const engine of ['discovery', 'dsh', 'claude', 'codex', 'opencode']) {
+  it('accepts every installed engine, including OpenCode and Grok, and rejects unknown ones', () => {
+    for (const engine of ['discovery', 'dsh', 'claude', 'codex', 'opencode', 'grok']) {
       expect(isBootstrapReadEngine(engine)).toBe(true)
     }
     expect(isBootstrapReadEngine('not-an-engine')).toBe(false)

@@ -17,7 +17,7 @@ export interface TurnRecord {
   readonly id: string
   readonly session: string
   readonly turn: number
-  readonly engine: 'dsh' | 'claude' | 'codex' | 'opencode'
+  readonly engine: 'dsh' | 'claude' | 'codex' | 'opencode' | 'grok'
   readonly minutes: number
   readonly reason: 'completed' | 'error' | 'aborted'
   readonly steps: number
@@ -35,7 +35,7 @@ export interface TurnRecord {
 
 const SESSION = /^[0-9a-f]{32}$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
-const ENGINES = new Set(['dsh', 'claude', 'codex', 'opencode'])
+const ENGINES = new Set(['dsh', 'claude', 'codex', 'opencode', 'grok'])
 const REASONS = new Set(['completed', 'error', 'aborted'])
 
 /** Largest values the relay accepts. Over a cap the whole line is dropped. */

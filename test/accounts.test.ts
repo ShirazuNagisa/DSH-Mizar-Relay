@@ -466,6 +466,23 @@ describe('registration and login', () => {
     })
     expect(normal).toEqual([])
 
+    const grok = await json(
+      base,
+      '/account/v1/bootstrap-read',
+      { deviceId: 'device-0002', engine: 'grok' },
+      token,
+    )
+    expect(grok.status).toBe(200)
+    expect(grok.body['token']).toBe('mz_bootstrap_read')
+    expect(grok.body['mode']).toBe('bootstrap-read')
+    expect(reads).toHaveLength(3)
+    expect(reads[2]).toMatchObject({
+      t: 'provision-read',
+      engine: 'grok',
+      ttlMs: 120_000,
+    })
+    expect(normal).toEqual([])
+
     const invalid = await json(
       base,
       '/account/v1/bootstrap-read',
@@ -474,7 +491,7 @@ describe('registration and login', () => {
     )
     expect(invalid.status).toBe(400)
     expect(invalid.body['error']).toBe('INVALID_INPUT')
-    expect(reads).toHaveLength(2)
+    expect(reads).toHaveLength(3)
     expect(normal).toEqual([])
     socket.close()
   })
